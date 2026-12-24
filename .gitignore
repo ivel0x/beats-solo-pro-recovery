@@ -1,0 +1,17 @@
+.DS_Store
+._*
+*.dSYM/
+*.o
+/build/
+/core
+# Keep personal diagnostics, installers and firmware out of commits.
+*.log
+*.zip
+*.dmg
+*.pkg
+*.exe
+*.dll
+*.ftab
+*.bin
+*.ipsw
+*.info

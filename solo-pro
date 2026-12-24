@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+if [ "$(uname -s)" != Darwin ]; then
+    echo "This utility requires macOS." >&2
+    exit 1
+fi
+if ! /usr/bin/xcrun --find clang >/dev/null 2>&1; then
+    echo "Install Apple Command Line Tools with xcode-select --install, then try again." >&2
+    exit 1
+fi
+cd "$(dirname "$0")"
+build="$(mktemp -d "${TMPDIR:-/tmp}/solo-pro.XXXXXXXX")"
+cleanup_solo_build() {
+    if [ -f "$build/solo-pro" ]; then unlink "$build/solo-pro"; fi
+    rmdir "$build"
+}
+trap cleanup_solo_build EXIT
+trap 'exit 1' HUP INT TERM
+/usr/bin/xcrun --sdk macosx clang -std=gnu11 -fobjc-arc -Wall -Wextra -O2 \
+    src/protocol.c src/recovery.c src/macos.m -framework Foundation -framework IOKit \
+    -o "$build/solo-pro"
+"$build/solo-pro" "$@"
