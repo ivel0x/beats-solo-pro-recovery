@@ -4,10 +4,17 @@
 
 On that pair, clearing a stuck firmware update state brought Bluetooth back in about three seconds. The repeating taps stopped. After unplugging, folding and reopening the headphones, the owner paired them with a phone and played audio. The firmware stayed at 4A394.
 
-> [!WARNING]
-> **Experimental, with one confirmed recovery.** The original one-use program performed the repair. This public version adds checks and has been tested with simulated devices. Its repair path has not been tried on another physical pair. A write could interrupt an update or leave the headphones unusable. There is no undo function.
+> [!IMPORTANT]
+> **The one successful repair used our original native macOS code.** The public [Mac utility](solo-pro) uses the same cleanup request with extra checks. We tested this release offline with simulated devices.
+>
+> **[Python convenience script](solo_pro.py) — untested on headphones.** We included it for people on Windows, Linux or macOS who want a no-compiler option. All Python checks so far have used simulations. [Python instructions](docs/python.md)
 
-## Start with a read-only check
+> [!WARNING]
+> Both versions are experimental. A write could interrupt an update or leave the headphones unusable. There is no undo function. **Do not try either repair on working headphones.**
+
+## Native macOS utility
+
+### Start with a read-only check
 
 You need a Mac, Apple Command Line Tools and a Lightning cable that carries **data**. Charge the headphones first. Keep both cups unfolded and still. Connect only one Solo Pro. Close other headphone utilities and wait for any actual firmware update to finish.
 
@@ -33,7 +40,7 @@ The launcher compiles the source locally. It needs no administrator privileges, 
 
 A white LED alone is insufficient. Try ordinary pairing and the normal button reset first. **Skip the repair if your headphones are working.**
 
-## Repair a matching pair
+### Repair a matching pair on macOS
 
 The change clears saved pending update and retry state on the audio chip. The program sends no firmware image, factory reset, controller restart or boot-mode change. The effect on other saved settings is uncertain.
 
@@ -48,6 +55,16 @@ sh ./solo-pro --repair
 
 If the result is uncertain, **do not repeat the repair**. Check whether the headphones now work and use only `--check` for further USB diagnosis. Even a lost acknowledgment can follow a successful change. If the headphones have a garbled Bluetooth name, you can rename them in Settings once connected.
 
+## Optional Python script · untested on hardware
+
+[One Python file](solo_pro.py) includes a terminal mode and an optional Tkinter window. With [uv](https://docs.astral.sh/uv/guides/scripts/) installed, run this from the repository folder for a read-only check.
+
+```sh
+uv run --no-build --python 3.12 --script solo_pro.py --check
+```
+
+Use `--gui` instead of `--check` for the window. This uses the prebuilt `hidapi` package. [Setup with standard Python, including Windows commands and limitations](docs/python.md).
+
 ## What went wrong?
 
 The audio chip reported current firmware selection `0x01` and pending selection `0xAE`. The startup code examined accepts `0x00` or `0x01` as targets, and treats `0xFF` as nothing pending. An invalid choice can lead to another restart. That would explain the brief bursts of USB replies and the failure to enter pairing mode.
@@ -60,10 +77,14 @@ The cleanup cleared the pending selection and also requested a reset of the retr
 
 The repair requires the Solo Pro USB interface, controller **1.9.12**, audio **4A394**, repeated **01 AE** readings during startup and the recorded update status. Other Beats models, builds and pending values are unsupported. There is no force option.
 
-Run the offline tests with a C11 compiler. They use a simulated transport and never open a USB device.
+Run the native offline tests with a C11 compiler. The Python tests are separate and need only Python 3.10 or newer. Neither suite opens USB.
 
 ```sh
 sh tests/run.sh
+```
+
+```sh
+python3 -B -m unittest discover -s tests -p test_python.py
 ```
 
 If you report a result, include the model, firmware numbers, current and pending values, symptoms and whether pairing survived a fold cycle. Omit serial numbers, Bluetooth addresses, personal device names and full system reports.

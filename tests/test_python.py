@@ -1,0 +1,410 @@
+"""Offline tests for the optional port. The window test skips if Tk is unavailable."""
+import io
+import struct
+import sys
+import time
+import unittest
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import solo_pro as app
+
+
+def crc(data):
+    # Polynomial division, independent of the script's bit loop.
+    remainder = int.from_bytes(data, "big") << 32
+    while remainder.bit_length() > 32:
+        remainder ^= 0x104C11DB7 << (remainder.bit_length() - 33)
+    return (remainder ^ 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def response(command, seq, payload, status=0):
+    frame = struct.pack("<2sHBHB", b"\xff\xb2", 12 + len(payload), seq, command+1, status) + payload
+    return b"\x02" + frame + crc(frame)
+
+
+class SimulatedHeadset:
+    """Clock and scripted responses for the original case and refusal paths."""
+
+    def __init__(self, fault="", lookup=0):
+        self.fault = fault
+        self.lookup = lookup
+        self.time = 0.0
+        self.confirmed = False
+        self.writes = []
+        self.reads = []
+        self.sequences = set()
+        self.versions = self.statuses = self.proofs = 0
+        self.cue = None
+        self.events = []
+        self.session = app.Session(self, self.check_same, self.events.append, self)
+
+    def perf_counter(self):
+        return self.time
+
+    def sleep(self, seconds):
+        self.time += seconds
+        if self.statuses == 2 and seconds <= .051 and self.fault == "late":
+            self.time += .25
+        if self.statuses == 2 and seconds > 1 and self.fault == "expired":
+            self.time += 20  # Stall while waiting for the final startup signal.
+
+    def check_same(self):
+        if self.fault == "swap" and self.confirmed:
+            raise app.Stop("Different device.")
+        if self.fault == "disconnected" and self.writes:
+            raise OSError()
+        if self.time == self.cue:  # Last lookup, immediately after the fresh zero.
+            self.time += self.lookup
+            if self.fault == "stale ack":
+                self.reads.append((0, response(0x1122, 0x6d, b"\xde")))
+
+    def confirm(self):
+        if self.versions != 2 or self.statuses != 1 or self.writes:
+            raise AssertionError("Approval offered too early")
+        self.confirmed = True
+        self.sleep(45)
+        return "cancel" if self.fault == "cancel" else "CLEAR AE"
+
+    def write(self, tx):
+        if len(tx) != 64 or tx[:3] != bytes.fromhex("02 FF B2"):
+            raise AssertionError("Bad report")
+        n = tx[3]
+        if crc(tx[1:n-3]) != tx[n-3:n+1] or any(tx[n+1:]):
+            raise AssertionError("Bad checksum or padding")
+        seq, command = struct.unpack_from("<BH", tx, 5)
+        if seq in self.sequences:
+            raise AssertionError("Reused sequence")
+        self.sequences.add(seq)
+        fault = self.fault
+        delay = .005
+        payload = tx[8:n-3]
+        if command == 0x0128:
+            data = bytes.fromhex("01 00 09 00 00 00 00 00 00 00 0c 00") + bytes(14)
+            if fault == "controller" or (fault == "controller changed" and self.confirmed):
+                data = bytes(26)
+        elif command == 0x0432:
+            data = bytes([int(fault != "folded")])
+        elif command == 0x1432:
+            if fault == "silent":
+                return 64
+            if self.writes or fault in ("healthy", "responsive"):
+                data = b"\x01" if fault != "closed after" else b"\x00"
+            else:
+                delay = .413
+                self.cue = self.time + delay
+                data = b"\x00"
+        elif command == 0x1128:
+            data = bytes.fromhex("28 00 c0 96 33 b3 95 37 04 00 b5 00") + bytes(12)
+            if fault == "firmware" or (fault == "firmware changed" and self.confirmed):
+                data = bytes(24)
+            if self.writes:
+                self.proofs += 1
+                delay = .3 if fault == "slow" else .006
+                data += b"\x01\xae" if fault == "unchanged" else b"\x01\xff"
+            else:
+                self.versions += 1
+                if self.cue is not None:
+                    delay = .070
+                if fault == "healthy" or (fault == "cleared" and self.confirmed):
+                    data += b"\x01\xff"
+                elif isinstance(fault, bytes):
+                    data += fault
+                else:
+                    data += b"\x01\xae"
+        elif command == 0x1122 and payload == b"\xde\x00":
+            self.statuses += 1
+            data = bytearray(25)
+            data[0], data[21] = 0xde, 0xff
+            if isinstance(fault, int) and self.confirmed:
+                data[fault] ^= 1
+            if fault == "status timeout":
+                return 64
+            delay = .276
+        elif command == 0x1122 and payload == b"\xde\x02":
+            if not self.confirmed or self.versions != 3 or self.statuses != 2 or self.writes:
+                raise AssertionError("Invalid write authorization")
+            if abs(self.time - self.cue - .050) > .001:
+                raise AssertionError("Missed cue")
+            self.writes.append(tx)
+            if fault in ("missing ack", "stale ack"):
+                return 64
+            if fault == "failed transfer":
+                raise OSError()
+            if fault == "short transfer":
+                return 12
+            data = b"\x00" if fault == "wrong echo" else b"\xde"
+            delay = .274
+        else:
+            raise AssertionError("Unexpected command")
+        self.reads.append((delay, response(command, seq, data)))
+        return len(tx)
+
+    def read(self, limit, timeout):
+        if not self.reads:
+            if timeout:
+                self.sleep(timeout / 1000)
+            return []
+        delay, frame = self.reads.pop(0)
+        self.sleep(delay)
+        return list(frame)
+
+
+class Protocol(unittest.TestCase):
+    def test_known_reports(self):
+        self.assertEqual(app.read_report("status", 0x6b),
+                         bytes.fromhex("02 ff b2 0d 00 6b 22 11 de 00 a8 ce 23 7d").ljust(64, b"\0"))
+        self.assertEqual(app.CLEAR_REPORT,
+                         bytes.fromhex("02 ff b2 0d 00 6d 22 11 de 02 5f b9 4f c6").ljust(64, b"\0"))
+        for name, seq in [("cleanup", 1), ("status", 0x6d), ("other", 1), ("status", 0)]:
+            with self.assertRaises(app.Stop):
+                app.read_report(name, seq)
+
+    def test_reply(self):
+        good = response(0x1122, 0x6d, b"\xde")
+        for raw in [good, good[1:], good.ljust(64, b"\x00")]:
+            self.assertEqual(app.parse_reply(raw, "cleanup", 0x6d), b"\xde")
+        self.assertIsNone(app.parse_reply(response(0x1122, 4, b"\xde"), "cleanup", 0x6d))
+        self.assertIsNone(app.parse_reply(b"\x03" + good[1:], "cleanup", 0x6d))
+        bad = [b"\x02garbage", response(0x1122, 0x6d, b"\xde", 3), response(0x1128, 0x6d, b"\xde"),
+               response(0x1122, 0x6d, b"\x00"), good[:-1] + bytes([good[-1]^1])]
+        for raw in bad + [good[:n] for n in range(len(good))]:
+            with self.assertRaises(app.Stop):
+                app.parse_reply(raw, "cleanup", 0x6d)
+
+    def test_descriptor(self):
+        desc = bytes.fromhex("06 00 FF 09 01 A1 01 85 02 75 08 95 3F 81 02 91 02 C0")
+        app.check_descriptor(desc)
+        for raw in (b"", desc[:8], desc.replace(b"\x3f", b"\x40"), desc[:-3], b"\xb4"):
+            with self.assertRaises(app.Stop):
+                app.check_descriptor(raw)
+
+    def test_device_match(self):
+        item = dict(path=b"usb", vendor_id=0x290b, product_id=0x0800, bus_type=1,
+                    product_string="Solo Pro", manufacturer_string="Beats Electronics",
+                    usage_page=0xff00)
+        hid = SimpleNamespace(HID_API_BUS_USB=1, enumerate=lambda v, p: [item])
+        self.assertEqual(app.find_headset(hid), b"usb")
+        other_usage = dict(item, usage_page=1)
+        for rows in [[item, item.copy()], [item, other_usage], [other_usage, item]]:
+            hid.enumerate = lambda v, p: rows
+            self.assertEqual(app.find_headset(hid), b"usb")
+        invalid_rows = [[], [item, dict(item, path=b"other")],
+                        [item, dict(other_usage, path=b"other")],
+                        [item, dict(item, product_string="Other")], [other_usage]]
+        for invalid in invalid_rows + [[dict(item, **{key: None})] for key in item]:
+            hid.enumerate = lambda v, p: invalid
+            with self.assertRaises(app.Stop):
+                app.find_headset(hid)
+
+
+class Transport(unittest.TestCase):
+    def test_backends(self):
+        modules = {name: SimpleNamespace(version_str=lambda: "0.16.0")
+                   for name in ("hid", "hidraw")}
+        with patch.dict(sys.modules, modules):
+            for platform, name in [("linux", "hidraw"), ("win32", "hid"), ("darwin", "hid")]:
+                with patch.object(sys, "platform", platform):
+                    self.assertIs(app.load_hid(), modules[name])
+            with patch.object(sys, "platform", "linux"), patch.dict(sys.modules, hidraw=None):
+                with self.assertRaises(app.Stop):
+                    app.load_hid()  # Do not fall back to libusb.
+
+    def test_nonblocking_required(self):
+        hid = Mock()
+        device = hid.device.return_value
+        device.get_report_descriptor.return_value = bytes.fromhex("85 02 75 08 95 3F 81 02 91 02")
+        device.set_nonblocking.return_value = -1
+        with patch.object(app, "load_hid", return_value=hid), \
+             patch.object(app, "session_lock", nullcontext), \
+             patch.object(app, "find_headset", return_value=b"usb"):
+            with self.assertRaisesRegex(app.Stop, "queued"):
+                with app.usb_device():
+                    self.fail("Opened with blocking reads")
+        device.set_nonblocking.assert_called_once_with(1)
+        device.write.assert_not_called()
+        device.close.assert_called_once()
+
+    def test_stray_reports(self):
+        unit = SimulatedHeadset()
+        # Even a valid reply with the next sequence is stale before the request.
+        unit.reads.append((0, response(0x0432, 0x21, b"\x00")))
+        self.assertEqual(unit.session.read("open")[0], b"\x01")
+        unit.reads.extend([(.001, b"\x03other"), (.002, response(0x0432, 0x21, b"\x00")),
+                           (.003, response(0x0432, 0x22, b"\x01"))])
+        self.assertEqual(unit.session.receive("open", 0x22, unit.time + 1)[0], b"\x01")
+        unit.reads.append((.001, b"\x02garbage"))
+        with self.assertRaises(app.Stop):
+            unit.session.receive("open", 0x23, unit.time + 1)
+
+    def test_continuous_traffic_stops_before_send(self):
+        unit = SimulatedHeadset()
+        unit.reads = [(0, b"\x03other")] * 100
+        with self.assertRaisesRegex(app.Stop, "queued"):
+            unit.session.read("open")
+        self.assertFalse(unit.sequences)
+
+
+class Sessions(unittest.TestCase):
+    def test_windows_clock(self):
+        class WindowsHeadset(SimulatedHeadset):
+            def monotonic(self):
+                return int(self.time * 64) / 64  # 15.625 ms ticks on older Windows Python.
+
+        for phase in range(8):
+            for lookup in (0, .008, .019, .030):
+                with self.subTest(phase=phase, lookup=lookup):
+                    unit = WindowsHeadset(lookup=lookup)
+                    unit.time = phase / 512
+                    # The simulated write checks real elapsed time within 1 ms.
+                    self.assertEqual(unit.session.run(unit.confirm), 0)
+                    self.assertEqual(unit.writes, [app.CLEAR_REPORT])
+
+    def test_slow_final_lookup(self):
+        unit = SimulatedHeadset(lookup=.090)
+        with self.assertRaisesRegex(app.Stop, "timing window"):
+            unit.session.run(unit.confirm)
+        self.assertFalse(unit.writes)
+
+    def test_expired_status(self):
+        unit = SimulatedHeadset("expired")
+        with self.assertRaisesRegex(app.Stop, "status expired"):
+            unit.session.run(unit.confirm)
+        self.assertEqual(unit.statuses, 2)
+        self.assertFalse(unit.writes)
+
+    def test_read_only(self):
+        for fault, outcome in [("", 2), ("healthy", 0)]:
+            unit = SimulatedHeadset(fault)
+            self.assertEqual(unit.session.run(), outcome)
+            self.assertFalse(unit.writes)
+
+    def test_confirmed(self):
+        unit = SimulatedHeadset()
+        self.assertEqual(unit.session.run(unit.confirm), 0)
+        self.assertEqual(unit.proofs, 3)
+        with self.assertRaises(app.Stop):
+            unit.session.run(unit.confirm)
+        self.assertEqual(unit.writes, [app.CLEAR_REPORT])
+
+    def test_no_changes(self):
+        faults = ["healthy", "controller", "controller changed", "firmware", "firmware changed",
+                  "folded", "silent", "responsive", "swap", "late", "cleared", "status timeout",
+                  "cancel", b"\x00\xae", b"\x01\x00", b"\x01\x01", b"\x01\x7f",
+                  0, 1, 2, *range(17, 25)]
+        for fault in faults:
+            with self.subTest(fault=fault):
+                unit = SimulatedHeadset(fault)
+                if fault in ("cancel", "healthy", "cleared"):
+                    self.assertEqual(unit.session.run(unit.confirm), 5 if fault == "cancel" else 0)
+                else:
+                    with self.assertRaises(app.Stop):
+                        unit.session.run(unit.confirm)
+                self.assertFalse(unit.writes)
+
+    def test_no_retry(self):
+        for fault in ["missing ack", "stale ack", "wrong echo", "failed transfer", "short transfer",
+                      "slow", "unchanged", "closed after", "disconnected"]:
+            with self.subTest(fault=fault):
+                unit = SimulatedHeadset(fault)
+                if fault == "disconnected":
+                    with self.assertRaises(OSError):
+                        unit.session.run(unit.confirm)
+                else:
+                    self.assertEqual(unit.session.run(unit.confirm), 4)
+                self.assertEqual(unit.writes, [app.CLEAR_REPORT])
+
+
+class CommandLine(unittest.TestCase):
+    def test_usage_and_help(self):
+        for args, code in [(["--chekc"], 64), (["--repair", "--check"], 64),
+                           (["--rep"], 64), (["--help"], 0)]:
+            with self.subTest(args=args), patch.object(app, "usb_device") as usb:
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                     self.assertRaises(SystemExit) as result:
+                    app.main(args)
+                self.assertEqual(result.exception.code, code)
+                usb.assert_not_called()
+
+    def test_noninteractive_repair(self):
+        with patch.object(app, "usb_device") as usb, redirect_stdout(io.StringIO()):
+            self.assertEqual(app.main(["--repair"]), 5)
+            usb.assert_not_called()
+
+    def test_results(self):
+        for args, fault, code in [([], "", 2), (["--check"], "healthy", 0),
+                                  (["--check"], "controller", 3), (["--repair"], "cancel", 5),
+                                  (["--repair"], "missing ack", 4), (["--repair"], "", 0)]:
+            unit = SimulatedHeadset(fault)
+            terminal = io.StringIO()
+            terminal.isatty = lambda: True
+            with self.subTest(args=args, fault=fault), patch.object(sys, "stdin", terminal), \
+                 redirect_stdout(terminal), patch.object(app, "prompt", unit.confirm), \
+                 patch.object(app, "usb_device", return_value=nullcontext((unit, unit.check_same))), \
+                 patch.object(app, "Session", return_value=unit.session):
+                self.assertEqual(app.main(args), code)
+                self.assertEqual(len(unit.writes), int(args == ["--repair"] and code in (0, 4)))
+        with patch.object(app, "usb_device", side_effect=app.Stop()), redirect_stdout(io.StringIO()):
+            self.assertEqual(app.main(["--check"]), 1)
+
+
+class Window(unittest.TestCase):
+    def test_close_and_uncertain_result(self):
+        try:
+            import tkinter as tk
+            from tkinter import simpledialog, ttk
+        except ImportError:
+            self.skipTest("Tkinter unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("No display available")
+        root.withdraw()
+        self.addCleanup(root.destroy)
+
+        def simulate(log, confirm):
+            if confirm is None:
+                return 2
+            if confirm() != "CLEAR AE":
+                return 5
+            log(app.UNCERTAIN)
+            return 4
+
+        def exercise_window():
+            bar = next(w for w in root.winfo_children() if isinstance(w, tk.Frame))
+            check, repair = [w for w in bar.winfo_children() if isinstance(w, ttk.Button)]
+            log = next(w for w in root.winfo_children() if isinstance(w, tk.Text))
+
+            def finish():
+                deadline = time.perf_counter() + 3
+                while check.instate(["disabled"]):
+                    self.assertLess(time.perf_counter(), deadline, "Window did not finish")
+                    root.update()
+                    time.sleep(.005)
+
+            self.assertTrue(repair.instate(["disabled"]))
+            check.invoke()
+            finish()
+            self.assertTrue(repair.instate(["!disabled"]))
+            repair.invoke()
+            commands = [root.protocol("WM_DELETE_WINDOW")]
+            if root.tk.call("tk", "windowingsystem") == "aqua":
+                commands.append("::tk::mac::Quit")
+            for command in commands:
+                root.tk.call(command)
+            finish()
+            text = log.get("1.0", "end")
+            self.assertEqual(text.count("Wait for this check"), len(commands))
+            self.assertIn(app.UNCERTAIN, text)
+            check.invoke()
+            finish()
+            self.assertTrue(repair.instate(["disabled"]))
+
+        with patch.object(tk, "Tk", return_value=root), patch.object(root, "mainloop", exercise_window), \
+             patch.object(app, "run", simulate), patch.object(simpledialog, "askstring", return_value="CLEAR AE"):
+            self.assertEqual(app.gui(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

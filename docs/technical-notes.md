@@ -1,6 +1,8 @@
 # What the tool checks
 
-This is a record of one repair on an A1881 and an interpretation of its matching 4A394 audio firmware. It is an unofficial procedure. The public tool uses the same cleanup report as the one-use program. It adds a second matching version read, interactive approval and another full check before the write.
+This is a record of one repair on an A1881 and an interpretation of its matching 4A394 audio firmware. It is an unofficial procedure. The original repair ran on native macOS code. The public Mac tool uses the same cleanup report as the one-use program. It adds a second matching version read, interactive approval and another full check before the write.
+
+The separate [Python script](python.md) is an **untested convenience port**. We compared its generated reports offline. The physical timings in this document all come from the original Mac investigation.
 
 ## Identification
 
