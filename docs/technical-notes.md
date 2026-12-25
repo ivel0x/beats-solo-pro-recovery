@@ -15,17 +15,31 @@ The protocol parser expects report ID 2 and a single B2P frame. It checks the fr
 | Controller version | First 12 payload bytes match 1.9.12 |
 | Controller hinge | Both cups open |
 | Audio hinge | A valid zero while the controller sees open. A timeout never counts. |
-| Audio version | First 12 bytes match 40.1187016003000000.181 (4A394), bytes 24 and 25 are `01 AE` |
+| Audio version | First 12 bytes match 40.1187016003000000.181 (4A394). Byte 24 is `01`. Byte 25 stays at the same value in `02`–`FE`. |
 | Update status | The 25-byte reply matches the recorded fields. Offset 0 is `DE`, 1–2 are zero and 17–24 are `00 00 00 00 FF 00 00 00`. |
 
-Offsets start at zero after the reply status byte. The version and status fields are observations on this build. Only the listed status offsets were retained. Other data is ignored. The status match alone cannot rule out a real update.
+Offsets start at zero after the reply status byte. The version and status fields are observations on this build. For a valid status reply the tools print only the listed offsets, in decimal, and their values in hexadecimal. The status match alone cannot rule out a real update.
+
+## What the pending byte means
+
+The one confirmed repair involved `01 AE`. We reviewed the following paths in the 4A394 audio firmware to assess other pending values.
+
+| Firmware offsets | Observation |
+| --- | --- |
+| `0x8CECC`, `0x818D8` | Initialization writes `FF` to byte zero of the settings record. The setter stores a byte and requests persistence. |
+| `0x7FA64`, `0x8089A`, `0x968A4` | The direct calls to that setter pass an update value, the cleanup value `FF`, or a byte from a diagnostic command. An unexpected byte alone does not establish damage. |
+| `0x812FA`, `0x817B2`, `0x81892`, `0x8E0BE` | These paths distinguish `FF` from a pending selection. |
+| `0x90F5E`, `0x10328` | One path falls back to the current selection for bytes above `01`. The selector rejects every target above `01`. |
+| `0x94D60`, `0x9695A` | The version and diagnostic paths read the saved byte. |
+
+We found no separate meaning for values in `02`–`FE` in the paths reviewed. Static inspection cannot rule out other uses. Only `AE` has a confirmed hardware result. Other values require an additional experimental opt-in. The tools never offer cleanup for pending `00`, `01` or `FF`.
 
 ## Timing and outcome
 
 1. Check for a matching startup pattern. The first check requires two timed version readings in separate windows and the update status. If the audio side is already responsive, an ordinary version read can rule out this fault.
-2. For repair, require a terminal and an exact confirmation. Repeat the controller check, a timed version read and an update status read on the same connected device.
+2. Remember the first eligible byte. Require the same selection on the second read and exact approval for that value. For a potential match, first require `EXPERIMENTAL` in the terminal or an extra confirmation in the Python window. After approval, repeat the controller check, timed version read and update status read on the same open handle. Stop if either selection changes.
 3. After the status read, wait up to 20 seconds for another suitable zero within the overall sampling budget. Aim for a 50 ms delay from that reply. Refuse the write outside 46–81 ms. The tolerance is a precaution around the observed timing. The actual timing margin is unknown.
-4. Send the fixed update cleanup report at most once per invocation. Check for a matching acknowledgment. Even if the reply is missing, give the device time and attempt read-only verification. There is no automatic retry.
+4. Send the fixed update cleanup report at most once per attempt. The input text and observed byte are used only for approval. The USB request carries no expected old value, so it cannot check for a change between the last read and the write. Check for a matching acknowledgment. Even if the reply is missing, give the device time and attempt read-only verification. There is no automatic retry.
 5. Check the controller and require four quick open-state replies and three consecutive quick `01 FF` version responses. USB verification cannot confirm sound or Bluetooth. Test those after unplugging and folding.
 
 In an earlier comparison on the faulty pair, 6 of 6 version requests sent about 50 ms after a zero worked. None of 6 at about 525 ms worked. The successful cleanup was sent 54.56 ms after a zero, and its reply arrived 328.99 ms after that zero. This is why the tool times the request from a fresh reply instead of using a fixed period.
@@ -49,10 +63,11 @@ A reset acknowledgment establishes receipt. We do not know whether the earlier f
 | --- | --- |
 | 0 | No pending selection, or cleanup acknowledged and USB checks passed. Read the printed result. |
 | 1 | Tooling, USB access or session lock unavailable |
-| 2 | Read-only check found the matching case |
+| 2 | Read-only check matched the original `01 AE` case |
 | 3 | A check failed or the result was inconclusive before a write |
 | 4 | Attempt made, outcome uncertain. Do not run repair again. |
 | 5 | Canceled or no interactive terminal |
+| 6 | Read-only check found a potential match with another unexpected pending value. No verified recovery for this value. |
 | 64 | Invalid arguments |
 
 Run `sh tests/run.sh` to exercise the protocol and recovery decision logic with generated replies. The tests do not validate macOS USB timing, physical hardware or persistence. To review the implementation, see [macOS transport](../src/macos.m), [decision logic](../src/recovery.c) and [wire format](../src/protocol.c).

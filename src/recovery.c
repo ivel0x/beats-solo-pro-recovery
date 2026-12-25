@@ -4,7 +4,10 @@
 typedef struct {
     Link *link;
     unsigned next;
+    uint8_t pending;  // Zero until the first eligible reading. Never sent over USB.
 } Session;
+
+enum { OBSERVED_PENDING = 0xae };
 
 static const uint8_t controllerBuild[] = {1,0,9,0,0,0,0,0,0,0,12,0};
 static const uint8_t audioBuild[] = {40,0,192,150,51,179,149,55,4,0,181,0};
@@ -31,12 +34,25 @@ static bool openHinge(Session *s) {
     return connected(s) && query(s, CONTROLLER_HINGE, &r) == OK && r.data[0] == 1;
 }
 
-static bool expectedTransferStatus(const Reply *r) {
+static bool expectedTransferStatus(FILE *out, const Reply *r) {
     // Only the selected offsets were retained in the original trace.
     // This is an empirical match, not a guarantee there is no active update.
-    const uint8_t tail[] = {0,0,0,0,0xff,0,0,0};
-    return r->data[0] == 0xde && !r->data[1] && !r->data[2] &&
-           memcmp(r->data+17, tail, sizeof tail) == 0;
+    static const struct { unsigned offset, expected; } fields[] = {
+        {0,0xde}, {1,0}, {2,0}, {17,0}, {18,0}, {19,0}, {20,0},
+        {21,0xff}, {22,0}, {23,0}, {24,0}
+    };
+    bool matches = true;
+    fputs("Update status (offset=value)", out);
+    for (size_t i = 0; i < sizeof fields / sizeof fields[0]; i++) {
+        unsigned offset = fields[i].offset;
+        fprintf(out, " %u=%02X", offset, r->data[offset]);
+        if (r->data[offset] != fields[i].expected) {
+            fprintf(out, " (expected %02X)", fields[i].expected);
+            matches = false;
+        }
+    }
+    fputc('\n', out);
+    return matches;
 }
 
 static bool audioMatches(const Reply *r) {
@@ -47,8 +63,23 @@ static void printVersion(FILE *out, const Reply *r) {
     fprintf(out, "Audio 4A394   current 0x%02X   pending 0x%02X\n", r->data[24], r->data[25]);
 }
 
-bool validConfirmation(const char *line) {
-    return line && strcmp(line, "CLEAR AE\n") == 0;
+static bool unexpectedPending(uint8_t pending) {
+    return pending >= 0x02 && pending <= 0xfe;
+}
+
+bool confirmPending(FILE *in, FILE *out, uint8_t pending) {
+    if (!unexpectedPending(pending)) return false;
+    char line[48], expected[16];
+    if (pending != OBSERVED_PENDING) {
+        fprintf(out, "No verified recovery for 01 %02X. Type EXPERIMENTAL to continue, "
+                     "or press Return to cancel > ", pending);
+        fflush(out);
+        if (!fgets(line, sizeof line, in) || strcmp(line, "EXPERIMENTAL\n")) return false;
+    }
+    snprintf(expected, sizeof expected, "CLEAR %02X\n", pending);
+    fprintf(out, "Type CLEAR %02X to proceed once, or press Return to cancel > ", pending);
+    fflush(out);
+    return fgets(line, sizeof line, in) && !strcmp(line, expected);
 }
 
 // Watch several independent startup windows. A zero is useful only if
@@ -96,7 +127,7 @@ static Outcome inspect(Session *s, bool finalCheck, double *cue) {
         waitUntil(s, hinge.at + .050);
         if (zero && matches == required) {
             Reply status;
-            if (query(s, TRANSFER_STATUS, &status) != OK || !expectedTransferStatus(&status)) {
+            if (query(s, TRANSFER_STATUS, &status) != OK || !expectedTransferStatus(out, &status)) {
                 fputs("Update status is missing or different. Leave the update state alone.\n", out);
                 return STOP;
             }
@@ -115,14 +146,21 @@ static Outcome inspect(Session *s, bool finalCheck, double *cue) {
             return STOP;
         }
         printVersion(out, &version);
-        if (version.data[25] == 0xff && version.data[24] <= 1) {
+        uint8_t current = version.data[24], pending = version.data[25];
+        if (s->pending && (current != 1 || pending != s->pending)) {
+            fprintf(out, "Selection changed from 01 %02X to %02X %02X. Stopping.\n",
+                    s->pending, current, pending);
+            return STOP;
+        }
+        if (pending == 0xff && current <= 1) {
             fputs("No firmware selection pending. This repair does not apply.\n", out);
             return SUCCESS;
         }
-        if (version.data[24] != 1 || version.data[25] != 0xae || !zero) {
-            fputs("Different selection or startup pattern. This case does not match.\n", out);
+        if (current != 1 || !unexpectedPending(pending) || !zero) {
+            fputs("Requires current 01, pending 02-FE and the startup pattern.\n", out);
             return STOP;
         }
+        if (!s->pending) s->pending = pending;
         matches++;
     }
     fputs("Could not capture enough startup replies. The diagnosis is inconclusive.\n", out);
@@ -153,24 +191,30 @@ static bool verify(Session *s) {
 }
 
 Outcome runSession(Link *link, bool repair) {
-    Session s = {link, 0x20};
+    Session s = {.link=link, .next=0x20};
     FILE *out = link->out;
     double cue = 0;
     fputs("Checking for one specific Solo Pro startup fault. This can take 75 seconds.\n", out);
     Outcome result = inspect(&s, false, &cue);
     if (result != MATCH) return result;
 
-    fputs("Matched the 01 AE case twice during startup.\n", out);
+    bool exact = s.pending == OBSERVED_PENDING;
+    if (exact) {
+        fputs("Matched the 01 AE case twice during startup.\n", out);
+    } else {
+        fprintf(out, "Potential match. Read 01 %02X twice during startup.\n"
+                     "Experimental. Only 01 AE has a confirmed recovery.\n", s.pending);
+    }
     if (!repair) {
         fputs("If pairing fails with repeating taps, review the risks in README.md before --repair.\n", out);
-        return MATCH;
+        return exact ? MATCH : POSSIBLE;
     }
     fputs("\nOnly continue for non-pairing Solo Pro headphones with repeating taps.\n"
           "Do not continue if an update is in progress or another tool is using them.\n"
           "One experimental USB request will change saved update and retry state.\n"
           "It may interrupt an update or leave the headphones unusable. There is no undo.\n"
           "Keep the cable connected until this tool finishes.\n", out);
-    if (!link->confirm(link->context)) return CANCELED;
+    if (!link->confirm(link->context, s.pending)) return CANCELED;
 
     fputs("Repeating the checks on the same device. Waiting for a fresh startup reply.\n", out);
     result = inspect(&s, true, &cue);

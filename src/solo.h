@@ -20,7 +20,7 @@ typedef struct {
 typedef enum { IGNORE, BAD_REPORT, RECEIVED } Parsed;
 typedef enum { OK, TIMEOUT, FAILED, LATE } Result;
 typedef enum { SUCCESS = 0, UNAVAILABLE = 1, MATCH = 2, STOP = 3,
-               UNCERTAIN = 4, CANCELED = 5, USAGE = 64 } Outcome;
+               UNCERTAIN = 4, CANCELED = 5, POSSIBLE = 6, USAGE = 64 } Outcome;
 
 // Only these six requests can be encoded. No raw command-line passthrough.
 uint32_t checksum(const uint8_t *p, size_t n);
@@ -37,10 +37,10 @@ typedef struct {
     double (*now)(void *);
     void (*waitUntil)(void *, double);
     bool (*connected)(void *);
-    bool (*confirm)(void *);
+    bool (*confirm)(void *, uint8_t pending);
     Result (*exchange)(void *, Request, uint8_t, double cue, Reply *);
 } Link;
 
 Outcome runSession(Link *link, bool repair);
-bool validConfirmation(const char *line);
+bool confirmPending(FILE *in, FILE *out, uint8_t pending);
 #endif

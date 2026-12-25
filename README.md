@@ -5,7 +5,7 @@
 On that pair, clearing a stuck firmware update state brought Bluetooth back in about three seconds. The repeating taps stopped. After unplugging, folding and reopening the headphones, the owner paired them with a phone and played audio. The firmware stayed at 4A394.
 
 > [!IMPORTANT]
-> **The one successful repair used our original native macOS code.** The public [Mac utility](solo-pro) uses the same cleanup request with extra checks. We tested this release offline with simulated devices.
+> **The one confirmed recovery was for `01 AE` using our original native macOS code.** The public [Mac utility](solo-pro) uses the same cleanup request with extra checks. We tested this release offline with simulated devices. Other unexpected pending values are experimental.
 >
 > **[Python convenience script](solo_pro.py) — untested on headphones.** We included it for people on Windows, Linux or macOS who want a no-compiler option. All Python checks so far have used simulations. [Python instructions](docs/python.md)
 
@@ -33,9 +33,10 @@ The launcher compiles the source locally. It needs no administrator privileges, 
 
 | What you see | What to do |
 | --- | --- |
-| `Matched the 01 AE case twice during startup.` | Read the repair section below if the headphones also fail to pair and make repeating taps. |
+| `Matched the 01 AE case twice during startup.` | This matches the one confirmed case. Consider repair only if the headphones also fail to pair and make repeating taps. |
+| `Potential match` | The same unexpected value appeared twice. We have no confirmed recovery for this value. You can share the read-only result or review the extra risks below. |
 | `No firmware selection pending.` | Leave the update state alone. A different issue may still prevent pairing. |
-| Different selection, firmware or update status | Stop. This tool has evidence for only one combination. |
+| Changing selections, an unsupported build or a different update status | Stop. The readings do not meet the checks for this procedure. |
 | Inconclusive or no supported USB interface | Check the model, use a data cable, connect directly to the Mac and unfold both cups. You can repeat the read-only check. |
 
 A white LED alone is insufficient. Try ordinary pairing and the normal button reset first. **Skip the repair if your headphones are working.**
@@ -48,8 +49,8 @@ The change clears saved pending update and retry state on the audio chip. The pr
 sh ./solo-pro --repair
 ```
 
-1. Let the checks finish. Only a matching pair gets a prompt. Type `CLEAR AE` and press Return to approve one attempt, or press Return alone to cancel.
-2. Leave the headphones connected and still. The tool checks the same device again and waits for the next startup window. Allow up to about three minutes in total, excluding the prompt.
+1. Let the checks finish. Press Return alone at any prompt to cancel. For the exact `01 AE` case, type `CLEAR AE` to approve one attempt. For a **potential match**, an unexpected value could have a meaning we missed. Only if you accept this risk, type `EXPERIMENTAL`, press Return, then type the confirmation shown for your value. For example, `01 B7` requires `CLEAR B7`.
+2. Leave the headphones connected and still. The tool checks the same device again and stops if either selection has changed. Allow up to about three minutes in total, excluding the prompts.
 3. Wait for the result. **An acknowledgment alone does not establish recovery.** The program also looks for three fast replies with the pending value cleared to `0xFF`.
 4. When the program finishes, unplug the cable, fold the cups for 10 seconds and reopen them near your phone. If needed, hold the left mode button for five seconds. Check pairing, playback in both ears and reconnection after folding.
 
@@ -75,7 +76,7 @@ The cleanup cleared the pending selection and also requested a reset of the retr
 
 ## Scope and testing
 
-The repair requires the Solo Pro USB interface, controller **1.9.12**, audio **4A394**, repeated **01 AE** readings during startup and the recorded update status. Other Beats models, builds and pending values are unsupported. There is no force option.
+Both versions require the Solo Pro USB interface, controller **1.9.12**, audio **4A394**, the startup pattern and the recorded update status. The current selection must be `01`. The same pending byte in `02`–`FE` must appear twice before approval and again afterward. Only `AE` has a confirmed recovery. Neither tool clears `00`, `01` or `FF`. There is no force option.
 
 Run the native offline tests with a C11 compiler. The Python tests are separate and need only Python 3.10 or newer. Neither suite opens USB.
 
@@ -87,6 +88,6 @@ sh tests/run.sh
 python3 -B -m unittest discover -s tests -p test_python.py
 ```
 
-If you report a result, include the model, firmware numbers, current and pending values, symptoms and whether pairing survived a fold cycle. Omit serial numbers, Bluetooth addresses, personal device names and full system reports.
+If you report a result, include the model, firmware numbers, current and pending values, the `Update status (offset=value)` line if shown, symptoms and whether pairing survived a fold cycle. Omit serial numbers, Bluetooth addresses, personal device names and full system reports.
 
 Independent community project. Apple and Beats have not endorsed it. The original code and documentation are available under the [MIT license](LICENSE).

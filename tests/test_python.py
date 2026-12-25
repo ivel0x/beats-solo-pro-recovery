@@ -27,9 +27,10 @@ def response(command, seq, payload, status=0):
 class SimulatedHeadset:
     """Clock and scripted responses for the original case and refusal paths."""
 
-    def __init__(self, fault="", lookup=0):
+    def __init__(self, fault="", lookup=0, pending=0xAE):
         self.fault = fault
         self.lookup = lookup
+        self.pending = pending
         self.time = 0.0
         self.confirmed = False
         self.writes = []
@@ -60,12 +61,14 @@ class SimulatedHeadset:
             if self.fault == "stale ack":
                 self.reads.append((0, response(0x1122, 0x6d, b"\xde")))
 
-    def confirm(self):
+    def confirm(self, pending):
         if self.versions != 2 or self.statuses != 1 or self.writes:
             raise AssertionError("Approval offered too early")
+        if pending != self.pending or not 2 <= pending <= 254:
+            raise AssertionError("Approval for the wrong value")
         self.confirmed = True
         self.sleep(45)
-        return "cancel" if self.fault == "cancel" else "CLEAR AE"
+        return "cancel" if self.fault == "cancel" else f"CLEAR {pending:02X}"
 
     def write(self, tx):
         if len(tx) != 64 or tx[:3] != bytes.fromhex("02 FF B2"):
@@ -102,23 +105,30 @@ class SimulatedHeadset:
             if self.writes:
                 self.proofs += 1
                 delay = .3 if fault == "slow" else .006
-                data += b"\x01\xae" if fault == "unchanged" else b"\x01\xff"
+                data += bytes((1, self.pending)) if fault == "unchanged" else b"\x01\xff"
             else:
                 self.versions += 1
                 if self.cue is not None:
                     delay = .070
                 if fault == "healthy" or (fault == "cleared" and self.confirmed):
                     data += b"\x01\xff"
+                elif (fault == "early change" and self.versions == 2) or (
+                        fault == "late change" and self.confirmed):
+                    data += bytes((1, 0xB7 if self.pending == 0xAE else 0xFE))
+                elif fault == "changed current" and self.confirmed:
+                    data += bytes((0, self.pending))
                 elif isinstance(fault, bytes):
                     data += fault
                 else:
-                    data += b"\x01\xae"
+                    data += bytes((1, self.pending))
         elif command == 0x1122 and payload == b"\xde\x00":
             self.statuses += 1
             data = bytearray(25)
             data[0], data[21] = 0xde, 0xff
             if isinstance(fault, int) and self.confirmed:
                 data[fault] ^= 1
+            if fault == "different status":
+                data[3], data[21] = 0xAF, 0xFE
             if fault == "status timeout":
                 return 64
             delay = .276
@@ -288,15 +298,60 @@ class Sessions(unittest.TestCase):
             unit.session.run(unit.confirm)
         self.assertEqual(unit.writes, [app.CLEAR_REPORT])
 
+    def test_all_pending_values(self):
+        for pending in range(256):
+            for repair in (False, True):
+                with self.subTest(pending=pending, repair=repair):
+                    unit = SimulatedHeadset(pending=pending)
+                    if pending in (0, 1):
+                        with self.assertRaises(app.Stop):
+                            unit.session.run(unit.confirm if repair else None)
+                    else:
+                        result = unit.session.run(unit.confirm if repair else None)
+                        if pending == 0xFF or repair:
+                            self.assertEqual(result, 0)
+                        else:
+                            self.assertEqual(result, 2 if pending == 0xAE else 6)
+                            self.assertIn("Matched the 01 AE" if pending == 0xAE else "Potential match",
+                                          "\n".join(unit.events))
+                    approved = repair and 2 <= pending <= 254
+                    self.assertEqual(unit.confirmed, approved)
+                    self.assertEqual(unit.writes, [app.CLEAR_REPORT] if approved else [])
+
+    def test_selection_must_stay_the_same(self):
+        for pending in (0xAE, 0xB7):
+            for fault in ("early change", "late change", "changed current", "cleared"):
+                with self.subTest(pending=pending, fault=fault):
+                    unit = SimulatedHeadset(fault, pending=pending)
+                    with self.assertRaisesRegex(app.Stop, "Selection changed"):
+                        unit.session.run(unit.confirm)
+                    self.assertEqual(unit.confirmed, fault != "early change")
+                    self.assertFalse(unit.writes)
+
+    def test_untested_value_requires_matching_approval(self):
+        for answer in ("CLEAR AE", "CLEAR b7", "CLEAR B7 ", "EXPERIMENTAL", None):
+            unit = SimulatedHeadset(pending=0xB7)
+            self.assertEqual(unit.session.run(lambda p: answer), 5)
+            self.assertFalse(unit.writes)
+
+    def test_status_diagnostics(self):
+        unit = SimulatedHeadset("different status", pending=0xB7)
+        with self.assertRaisesRegex(app.Stop, "status differs"):
+            unit.session.run()
+        text = "\n".join(unit.events)
+        self.assertIn(" 21=FE (expected FF)", text)
+        self.assertNotIn(" 3=", text)
+        self.assertFalse(unit.writes)
+
     def test_no_changes(self):
         faults = ["healthy", "controller", "controller changed", "firmware", "firmware changed",
-                  "folded", "silent", "responsive", "swap", "late", "cleared", "status timeout",
-                  "cancel", b"\x00\xae", b"\x01\x00", b"\x01\x01", b"\x01\x7f",
+                  "folded", "silent", "responsive", "swap", "late", "status timeout",
+                  "cancel", b"\x00\xae", b"\x00\xb7", b"\x01\x00", b"\x01\x01",
                   0, 1, 2, *range(17, 25)]
         for fault in faults:
             with self.subTest(fault=fault):
                 unit = SimulatedHeadset(fault)
-                if fault in ("cancel", "healthy", "cleared"):
+                if fault in ("cancel", "healthy"):
                     self.assertEqual(unit.session.run(unit.confirm), 5 if fault == "cancel" else 0)
                 else:
                     with self.assertRaises(app.Stop):
@@ -317,6 +372,19 @@ class Sessions(unittest.TestCase):
 
 
 class CommandLine(unittest.TestCase):
+    def test_dynamic_prompt(self):
+        for pending, answers, expected in [
+                (0xAE, ["CLEAR AE"], "CLEAR AE"),
+                (0xB7, ["CLEAR B7"], ""),
+                (0xB7, ["EXPERIMENTAL", "CLEAR B7"], "CLEAR B7"),
+                (2, ["EXPERIMENTAL", "CLEAR 02"], "CLEAR 02")]:
+            with self.subTest(answers=answers), redirect_stdout(io.StringIO()), \
+                 patch("builtins.input", side_effect=answers) as ask:
+                self.assertEqual(app.prompt(pending), expected)
+                if expected:
+                    self.assertIn(expected, ask.call_args.args[0])
+                self.assertEqual(ask.call_count, len(answers))
+
     def test_usage_and_help(self):
         for args, code in [(["--chekc"], 64), (["--repair", "--check"], 64),
                            (["--rep"], 64), (["--help"], 0)]:
@@ -334,6 +402,7 @@ class CommandLine(unittest.TestCase):
 
     def test_results(self):
         for args, fault, code in [([], "", 2), (["--check"], "healthy", 0),
+                                  (["--check"], b"\x01\xb7", 6),
                                   (["--check"], "controller", 3), (["--repair"], "cancel", 5),
                                   (["--repair"], "missing ack", 4), (["--repair"], "", 0)]:
             unit = SimulatedHeadset(fault)
@@ -350,10 +419,10 @@ class CommandLine(unittest.TestCase):
 
 
 class Window(unittest.TestCase):
-    def test_close_and_uncertain_result(self):
+    def test_review_close_and_uncertain_result(self):
         try:
             import tkinter as tk
-            from tkinter import simpledialog, ttk
+            from tkinter import messagebox, simpledialog, ttk
         except ImportError:
             self.skipTest("Tkinter unavailable")
         try:
@@ -363,13 +432,26 @@ class Window(unittest.TestCase):
         root.withdraw()
         self.addCleanup(root.destroy)
 
-        def simulate(log, confirm):
-            if confirm is None:
-                return 2
-            if confirm() != "CLEAR AE":
-                return 5
-            log(app.UNCERTAIN)
-            return 4
+        # Exercise the real worker, checks, queue and consent logic with fake USB.
+        units = iter([SimulatedHeadset(), SimulatedHeadset("cancel"),
+                      SimulatedHeadset(pending=0xB7), SimulatedHeadset(pending=0xFE),
+                      SimulatedHeadset(pending=0xB7), SimulatedHeadset(pending=0xB7),
+                      SimulatedHeadset(pending=0xB7), SimulatedHeadset("missing ack", pending=0xB7),
+                      SimulatedHeadset()])
+        active = None
+        session_type = app.Session
+
+        def next_device():
+            nonlocal active
+            active = next(units)
+            return nullcontext((active, active.check_same))
+
+        def confirm(title, question, parent):
+            if "CLEAR AE" in question:
+                return active.confirm(0xAE)
+            if "CLEAR B7" in question:
+                return active.confirm(0xB7)
+            return None
 
         def exercise_window():
             bar = next(w for w in root.winfo_children() if isinstance(w, tk.Frame))
@@ -384,9 +466,39 @@ class Window(unittest.TestCase):
                     time.sleep(.005)
 
             self.assertTrue(repair.instate(["disabled"]))
+            # The original case goes straight to the value-specific prompt.
+            check.invoke()
+            finish()
+            repair.invoke()
+            finish()
+            consent.assert_not_called()
+            typed.assert_called_once()
+            self.assertIn("CLEAR AE", typed.call_args.args[1])
+            self.assertFalse(active.writes)
+            typed.reset_mock()
+
+            # A different pending byte in the fresh session cancels review.
             check.invoke()
             finish()
             self.assertTrue(repair.instate(["!disabled"]))
+            repair.invoke()
+            finish()
+            self.assertIn("changed since", log.get("1.0", "end"))
+            consent.assert_not_called()
+            self.assertFalse(active.writes)
+
+            # Declining experimental consent skips the typed confirmation.
+            check.invoke()
+            finish()
+            repair.invoke()
+            finish()
+            self.assertEqual(consent.call_count, 1)
+            self.assertIn("01 B7", consent.call_args.args[1])
+            typed.assert_not_called()
+            self.assertFalse(active.writes)
+
+            check.invoke()
+            finish()
             repair.invoke()
             commands = [root.protocol("WM_DELETE_WINDOW")]
             if root.tk.call("tk", "windowingsystem") == "aqua":
@@ -397,12 +509,18 @@ class Window(unittest.TestCase):
             text = log.get("1.0", "end")
             self.assertEqual(text.count("Wait for this check"), len(commands))
             self.assertIn(app.UNCERTAIN, text)
+            self.assertEqual(active.writes, [app.CLEAR_REPORT])
+            typed.assert_called_once()
             check.invoke()
             finish()
             self.assertTrue(repair.instate(["disabled"]))
 
-        with patch.object(tk, "Tk", return_value=root), patch.object(root, "mainloop", exercise_window), \
-             patch.object(app, "run", simulate), patch.object(simpledialog, "askstring", return_value="CLEAR AE"):
+        with (patch.object(tk, "Tk", return_value=root),
+              patch.object(root, "mainloop", exercise_window),
+              patch.object(app, "usb_device", next_device),
+              patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)),
+              patch.object(messagebox, "askokcancel", side_effect=[False, True]) as consent,
+              patch.object(simpledialog, "askstring", side_effect=confirm) as typed):
             self.assertEqual(app.gui(), 0)
 
 

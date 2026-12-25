@@ -34,6 +34,9 @@ VERIFIED = ("USB checks passed. Unplug, fold for 10 seconds, reopen, "
 VID, PID = 0x290B, 0x0800
 MCU_BUILD = bytes.fromhex("01 00 09 00 00 00 00 00 00 00 0C 00")
 AUDIO_BUILD = bytes.fromhex("28 00 C0 96 33 B3 95 37 04 00 B5 00")
+OBSERVED_PENDING = 0xAE
+MATCH, POSSIBLE = 2, 6
+STATUS_FIELDS = {0: 0xDE, 1: 0, 2: 0, 17: 0, 18: 0, 19: 0, 20: 0, 21: 0xFF, 22: 0, 23: 0, 24: 0}
 # All reads are fixed. The only state-changing report is pinned separately.
 READS = {
     "controller": (0x0128, b"", 26),
@@ -219,6 +222,7 @@ class Session:
         self.clock = clock
         self.seq = 0x20
         self.attempted = False
+        self.pending = None  # First eligible reading, retained through the final check.
 
     def now(self):
         # On Windows before Python 3.13, monotonic() can tick in ~16 ms steps.
@@ -313,22 +317,39 @@ class Session:
             self.wait_until(at + .050)
             if zero and matches == required:
                 data, status_at = self.read("status")
-                if not data or data[:3] != b"\xde\x00\x00" or data[17:] != bytes.fromhex(
-                        "00 00 00 00 FF 00 00 00"):
-                    raise Stop("Update status differs or is unavailable.")
+                if not data:
+                    raise Stop("Update status is unavailable.")
+                fields = []
+                differs = False
+                for i, expected in STATUS_FIELDS.items():
+                    fields.append(f"{i}={data[i]:02X}")
+                    if data[i] != expected:
+                        fields.append(f"(expected {expected:02X})")
+                        differs = True
+                self.log("Update status (offset=value) " + " ".join(fields))
+                if differs:
+                    raise Stop("Update status differs. Leave the update state alone.")
                 self.log("Update status matches the original observation.")
                 if not final:
                     return True
                 expires = min(expires, status_at + 20)
                 continue
             selection, _ = self.version()
-            if selection is None and zero:
-                continue
+            if selection is None:
+                if zero:
+                    continue
+                raise Stop("No audio version reply.")
+            current, pending = selection
+            if self.pending is not None and selection != (1, self.pending):
+                raise Stop(f"Selection changed from 01 {self.pending:02X} to "
+                           f"{current:02X} {pending:02X}. Stopping.")
             if selection in ((0, 255), (1, 255)):
                 self.log("Nothing pending. This repair does not apply.")
                 return None
-            if selection != (1, 0xAE) or not zero:
-                raise Stop("No matching 01 AE startup pattern.")
+            if current != 1 or not 0x02 <= pending <= 0xFE or not zero:
+                raise Stop("Requires current 01, pending 02-FE and the startup pattern.")
+            if self.pending is None:
+                self.pending = pending
             matches += 1
         raise Stop("Inconclusive. Too few usable startup replies.")
 
@@ -357,10 +378,15 @@ class Session:
         self.clock.sleep(.38)
         if self.inspect() is None:
             return 0
-        self.log("Matched the 01 AE case twice during startup.")
+        exact = self.pending == OBSERVED_PENDING
+        if exact:
+            self.log("Matched the 01 AE case twice during startup.")
+        else:
+            self.log(f"Potential match. Read 01 {self.pending:02X} twice during startup.")
+            self.log("Experimental. Only 01 AE has a confirmed recovery.")
         if confirm is None:
-            return 2
-        if confirm() != "CLEAR AE":
+            return MATCH if exact else POSSIBLE
+        if confirm(self.pending) != f"CLEAR {self.pending:02X}":
             self.log("Canceled.")
             return 5
         self.log("Rechecking the same headphones before any change...")
@@ -397,12 +423,14 @@ class Session:
         return 4
 
 
-def run(log, confirm=None):
+def run(log, confirm=None, *, on_match=None):
     session = None
     try:
         with usb_device() as (device, same):
             session = Session(device, same, log)
             result = session.run(confirm)
+            if on_match and result in (MATCH, POSSIBLE):
+                on_match(session.pending)
     except (Stop, OSError, ValueError, KeyboardInterrupt, AttributeError) as exc:
         if session and session.attempted:
             log(UNCERTAIN)
@@ -419,10 +447,15 @@ def run(log, confirm=None):
     return result
 
 
-def prompt():
+def prompt(pending):
     print(RISK)
     try:
-        return input("Type CLEAR AE to proceed once, or Return to cancel > ")
+        if pending != OBSERVED_PENDING:
+            answer = input(f"No verified recovery for 01 {pending:02X}. "
+                           "Type EXPERIMENTAL to continue, or Return to cancel > ")
+            if answer != "EXPERIMENTAL":
+                return ""
+        return input(f"Type CLEAR {pending:02X} to proceed once, or Return to cancel > ")
     except EOFError:
         return ""
 
@@ -434,7 +467,7 @@ def gui():
     import textwrap
     try:
         import tkinter as tk
-        from tkinter import ttk, simpledialog
+        from tkinter import ttk, simpledialog, messagebox
     except ImportError:
         print("Tkinter is missing. Use --check in a terminal or Python with Tk support.")
         return 1
@@ -452,6 +485,7 @@ def gui():
     messages = queue.Queue()
     busy = False
     uncertain = False
+    checked_pending = None
 
     def label(row, text, size=12, bold=False, bg="#eff4f5", fg="#163548"):
         item = tk.Label(root, text=text, anchor="w", justify="left", fg=fg, bg=bg,
@@ -482,15 +516,16 @@ def gui():
         log.see("end")
         log.configure(state="disabled")
 
-    def request_confirmation():
+    def request_confirmation(pending):
         answer = queue.Queue()
-        messages.put(("ask", answer))
+        messages.put(("ask", (pending, answer)))
         return answer.get()
 
     def worker(change):
         try:
             code = run(lambda text: messages.put(("log", text)),
-                       request_confirmation if change else None)
+                       request_confirmation if change else None,
+                       on_match=lambda pending: messages.put(("match", pending)))
         except Exception:
             messages.put(("log", UNCERTAIN if change else "Check interrupted. No repair requested."))
             code = 4 if change else 3
@@ -508,28 +543,42 @@ def gui():
         threading.Thread(target=worker, args=(change,)).start()
 
     def process():
-        nonlocal busy, uncertain
+        nonlocal busy, uncertain, checked_pending
         while not messages.empty():
             kind, value = messages.get()
             if kind == "log":
                 show(value)
+            elif kind == "match":
+                checked_pending = value
             elif kind == "ask":
+                pending, reply = value
                 answer = None
                 try:
+                    if pending != checked_pending:
+                        show("The pending value changed since the window's check. Stopping.")
+                        continue
+                    if pending != OBSERVED_PENDING and not messagebox.askokcancel(
+                            "Untested pending value",
+                            f"No verified recovery for 01 {pending:02X}. Our only confirmed "
+                            "case was 01 AE. Continue to experimental repair confirmation?",
+                            icon="warning", default="cancel", parent=root):
+                        continue
                     answer = simpledialog.askstring("One experimental attempt",
-                        NOTICE + "\n\n" + textwrap.fill(RISK, 58) + "\n\nType CLEAR AE to confirm.", parent=root)
+                        NOTICE + "\n\n" + textwrap.fill(RISK, 58) +
+                        f"\n\nType CLEAR {pending:02X} to confirm.", parent=root)
                 finally:
-                    value.put(answer)
+                    reply.put(answer)
             else:
                 busy = False
                 progress.stop()
                 heading.configure(text={0: "Checks complete", 1: "Device unavailable",
-                                        2: "Matching fault found", 3: "Check stopped",
-                                        4: "Outcome uncertain", 5: "Canceled"}[value])
+                                        MATCH: "Exact match · 01 AE", 3: "Check stopped",
+                                        4: "Outcome uncertain", 5: "Canceled",
+                                        POSSIBLE: "Potential match · experimental"}[value])
                 check.configure(state="normal")
                 if value == 4:
                     uncertain = True
-                if value == 2 and not uncertain:
+                if value in (MATCH, POSSIBLE) and not uncertain:
                     repair.configure(state="normal")
                     show("Review the risks before considering repair.")
         root.after(80, process)
@@ -561,7 +610,9 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="read-only check (default)")
     mode.add_argument("--gui", action="store_true", help="open the optional Tkinter window")
-    mode.add_argument("--repair", action="store_true", help="check, ask, and attempt one cleanup")
+    mode.add_argument("--repair", action="store_true",
+                      help="confirm the observed value and attempt one cleanup. "
+                           "Values other than AE require an extra experimental opt-in")
     args = parser.parse_args(argv)
     if args.gui:
         return gui()

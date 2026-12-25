@@ -29,6 +29,6 @@ The Bluetooth name was garbled when the headphones reappeared. The firmware keep
 
 ## Would this work for another pair?
 
-The [macOS utility](../README.md) starts with a read-only diagnosis. The public repair is deliberately limited to the combination above. We have one confirmed recovery, using the original one-use native macOS implementation. The [Python port](python.md) is an untested convenience option for others. No headphones were repaired or tested with it. A successful check on another pair would be useful evidence, even if the owner decides against a write.
+The [macOS utility](../README.md) starts with a read-only diagnosis. We have one confirmed recovery for `01 AE`, using the original one-use native macOS implementation. A different, repeatable unexpected pending byte on the same builds may produce similar symptoms. The public tools label that result a **potential match** and require separate consent. The [Python port](python.md) remains untested on headphones. Read-only results from other pairs would help us understand which values occur.
 
 For the specific timings, limits and refusal conditions, see the [technical notes](technical-notes.md).
