@@ -4,10 +4,8 @@
 typedef struct {
     Link *link;
     unsigned next;
-    uint8_t pending;  // Zero until the first eligible reading. Never sent over USB.
+    Selection selection;  // Pending is zero until the first eligible reading.
 } Session;
-
-enum { OBSERVED_PENDING = 0xae };
 
 static const uint8_t controllerBuild[] = {1,0,9,0,0,0,0,0,0,0,12,0};
 static const uint8_t audioBuild[] = {40,0,192,150,51,179,149,55,4,0,181,0};
@@ -63,21 +61,27 @@ static void printVersion(FILE *out, const Reply *r) {
     fprintf(out, "Audio 4A394   current 0x%02X   pending 0x%02X\n", r->data[24], r->data[25]);
 }
 
-static bool unexpectedPending(uint8_t pending) {
-    return pending >= 0x02 && pending <= 0xfe;
+static bool eligible(Selection value) {
+    return value.current <= 1 && value.pending >= 0x02 && value.pending <= 0xfe;
 }
 
-bool confirmPending(FILE *in, FILE *out, uint8_t pending) {
-    if (!unexpectedPending(pending)) return false;
+static bool originalCase(Selection value) {
+    return value.current == 1 && value.pending == 0xae;
+}
+
+bool confirmSelection(FILE *in, FILE *out, Selection value) {
+    if (!eligible(value)) return false;
     char line[48], expected[16];
-    if (pending != OBSERVED_PENDING) {
-        fprintf(out, "No verified recovery for 01 %02X. Type EXPERIMENTAL to continue, "
-                     "or press Return to cancel > ", pending);
+    if (!originalCase(value)) {
+        fprintf(out, "No verified recovery for %02X %02X. Type EXPERIMENTAL to continue, "
+                     "or press Return to cancel > ", value.current, value.pending);
         fflush(out);
         if (!fgets(line, sizeof line, in) || strcmp(line, "EXPERIMENTAL\n")) return false;
     }
-    snprintf(expected, sizeof expected, "CLEAR %02X\n", pending);
-    fprintf(out, "Type CLEAR %02X to proceed once, or press Return to cancel > ", pending);
+    // Preserve slot 01's existing prompts. Slot 00 requires both bytes.
+    const char *slot = value.current == 0 ? "00 " : "";
+    snprintf(expected, sizeof expected, "CLEAR %s%02X\n", slot, value.pending);
+    fprintf(out, "Type CLEAR %s%02X to proceed once, or press Return to cancel > ", slot, value.pending);
     fflush(out);
     return fgets(line, sizeof line, in) && !strcmp(line, expected);
 }
@@ -146,21 +150,22 @@ static Outcome inspect(Session *s, bool finalCheck, double *cue) {
             return STOP;
         }
         printVersion(out, &version);
-        uint8_t current = version.data[24], pending = version.data[25];
-        if (s->pending && (current != 1 || pending != s->pending)) {
-            fprintf(out, "Selection changed from 01 %02X to %02X %02X. Stopping.\n",
-                    s->pending, current, pending);
+        Selection value = {version.data[24], version.data[25]};
+        if (s->selection.pending && (value.current != s->selection.current ||
+                                     value.pending != s->selection.pending)) {
+            fprintf(out, "Selection changed from %02X %02X to %02X %02X. Stopping.\n",
+                    s->selection.current, s->selection.pending, value.current, value.pending);
             return STOP;
         }
-        if (pending == 0xff && current <= 1) {
+        if (value.pending == 0xff && value.current <= 1) {
             fputs("No firmware selection pending. This repair does not apply.\n", out);
             return SUCCESS;
         }
-        if (current != 1 || !unexpectedPending(pending) || !zero) {
-            fputs("Requires current 01, pending 02-FE and the startup pattern.\n", out);
+        if (!eligible(value) || !zero) {
+            fputs("Requires current 00 or 01, pending 02-FE and the startup pattern.\n", out);
             return STOP;
         }
-        if (!s->pending) s->pending = pending;
+        if (!s->selection.pending) s->selection = value;
         matches++;
     }
     fputs("Could not capture enough startup replies. The diagnosis is inconclusive.\n", out);
@@ -184,8 +189,12 @@ static bool verify(Session *s) {
         start = now(s);
         if (query(s, AUDIO_VERSION, &version) != OK || !audioMatches(&version)) return false;
         printVersion(out, &version);
-        if (version.data[24] != 1 || version.data[25] != 0xff ||
-            version.at - start > .090) return false;
+        if (version.data[24] != s->selection.current) {
+            fprintf(out, "Active slot changed from %02X to %02X.\n",
+                    s->selection.current, version.data[24]);
+            return false;
+        }
+        if (version.data[25] != 0xff || version.at - start > .090) return false;
     }
     return connected(s);
 }
@@ -198,12 +207,15 @@ Outcome runSession(Link *link, bool repair) {
     Outcome result = inspect(&s, false, &cue);
     if (result != MATCH) return result;
 
-    bool exact = s.pending == OBSERVED_PENDING;
+    bool exact = originalCase(s.selection);
     if (exact) {
         fputs("Matched the 01 AE case twice during startup.\n", out);
     } else {
-        fprintf(out, "Potential match. Read 01 %02X twice during startup.\n"
-                     "Experimental. Only 01 AE has a confirmed recovery.\n", s.pending);
+        fprintf(out, "Potential match. Read %02X %02X twice during startup.\n"
+                     "Experimental. Only 01 AE has a confirmed recovery.\n",
+                s.selection.current, s.selection.pending);
+        if (s.selection.current == 0)
+            fputs("We have not verified whether slot 00 stays active across a restart.\n", out);
     }
     if (!repair) {
         fputs("If pairing fails with repeating taps, review the risks in README.md before --repair.\n", out);
@@ -214,7 +226,7 @@ Outcome runSession(Link *link, bool repair) {
           "One experimental USB request will change saved update and retry state.\n"
           "It may interrupt an update or leave the headphones unusable. There is no undo.\n"
           "Keep the cable connected until this tool finishes.\n", out);
-    if (!link->confirm(link->context, s.pending)) return CANCELED;
+    if (!link->confirm(link->context, s.selection)) return CANCELED;
 
     fputs("Repeating the checks on the same device. Waiting for a fresh startup reply.\n", out);
     result = inspect(&s, true, &cue);
@@ -235,11 +247,13 @@ Outcome runSession(Link *link, bool repair) {
     waitUntil(&s, now(&s) + 9.0);
     bool verified = verify(&s);
     if (verified && accepted) {
-        fputs("USB verification passed. Four open readings and three 01 FF replies.\n"
-              "Unplug, fold for 10 seconds, reopen, then check Bluetooth pairing and playback.\n", out);
+        fprintf(out, "USB verification passed. Four open readings and three %02X FF replies.\n"
+                     "Unplug, fold for 10 seconds, reopen, then check Bluetooth pairing and playback.\n",
+                s.selection.current);
         return SUCCESS;
     }
-    if (verified) fputs("The three reads now show 01 FF, but receipt was uncertain.\n", out);
+    if (verified) fprintf(out, "The three reads now show %02X FF, but receipt was uncertain.\n",
+                          s.selection.current);
     fputs("Could not fully verify the change. Do not repeat the repair.\n"
           "Check pairing and playback. Use only --check for further USB diagnosis.\n", out);
     return UNCERTAIN;

@@ -5,7 +5,7 @@
 On that pair, clearing a stuck firmware update state brought Bluetooth back in about three seconds. The repeating taps stopped. After unplugging, folding and reopening the headphones, the owner paired them with a phone and played audio. The firmware stayed at 4A394.
 
 > [!IMPORTANT]
-> **The one confirmed recovery was for `01 AE` using our original native macOS code.** The public [Mac utility](solo-pro) uses the same cleanup request with extra checks. We tested this release offline with simulated devices. Other unexpected pending values are experimental.
+> **The one confirmed recovery was for `01 AE` using our original native macOS code.** The public [Mac utility](solo-pro) uses the same cleanup request with extra checks. We tested this release offline with simulated devices. All other eligible combinations, including every case with active slot `00`, require extra experimental consent.
 >
 > **[Python convenience script](solo_pro.py) — untested on headphones.** We included it for people on Windows, Linux or macOS who want a no-compiler option. All Python checks so far have used simulations. [Python instructions](docs/python.md)
 
@@ -34,7 +34,7 @@ The launcher compiles the source locally. It needs no administrator privileges, 
 | What you see | What to do |
 | --- | --- |
 | `Matched the 01 AE case twice during startup.` | This matches the one confirmed case. Consider repair only if the headphones also fail to pair and make repeating taps. |
-| `Potential match` | The same unexpected value appeared twice. We have no confirmed recovery for this value. You can share the read-only result or review the extra risks below. |
+| `Potential match` | The same active slot and unexpected pending value appeared twice, for example `00 92`. We have no confirmed recovery for that combination. Review the extra risks below. |
 | `No firmware selection pending.` | Leave the update state alone. A different issue may still prevent pairing. |
 | Changing selections, an unsupported build or a different update status | Stop. The readings do not meet the checks for this procedure. |
 | Inconclusive or no supported USB interface | Check the model, use a data cable, connect directly to the Mac and unfold both cups. You can repeat the read-only check. |
@@ -49,10 +49,18 @@ The change clears saved pending update and retry state on the audio chip. The pr
 sh ./solo-pro --repair
 ```
 
-1. Let the checks finish. Press Return alone at any prompt to cancel. For the exact `01 AE` case, type `CLEAR AE` to approve one attempt. For a **potential match**, an unexpected value could have a meaning we missed. Only if you accept this risk, type `EXPERIMENTAL`, press Return, then type the confirmation shown for your value. For example, `01 B7` requires `CLEAR B7`.
-2. Leave the headphones connected and still. The tool checks the same device again and stops if either selection has changed. Allow up to about three minutes in total, excluding the prompts.
-3. Wait for the result. **An acknowledgment alone does not establish recovery.** The program also looks for three fast replies with the pending value cleared to `0xFF`.
-4. When the program finishes, unplug the cable, fold the cups for 10 seconds and reopen them near your phone. If needed, hold the left mode button for five seconds. Check pairing, playback in both ears and reconnection after folding.
+Let the checks finish. For a **potential match**, the unexpected value could have a meaning we missed. We also haven't verified whether slot `00` stays active across a restart. Only proceed if you accept these risks. Follow the prompts for your readings, pressing Return after each answer. Press Return alone at either prompt to cancel.
+
+| Active slot and pending value | Terminal confirmation for one attempt |
+| --- | --- |
+| `01 AE` | `CLEAR AE` |
+| `01 B7` (example) | `EXPERIMENTAL` then `CLEAR B7` |
+| `00 92` (example) | `EXPERIMENTAL` then `CLEAR 00 92` |
+| `00 AE` | `EXPERIMENTAL` then `CLEAR 00 AE` |
+
+1. Leave the headphones connected and still. The tool checks the same device again and stops if either byte has changed. Allow up to about three minutes in total, excluding the prompts.
+2. Wait for the result. **An acknowledgment alone does not establish recovery.** USB verification also requires three fast replies with the original active slot and pending value `FF`. For `00 92` all three must show `00 FF`. A slot change makes the outcome uncertain.
+3. When the program finishes, unplug the cable, fold the cups for 10 seconds and reopen them near your phone. If needed, hold the left mode button for five seconds. Check pairing, playback in both ears and reconnection after folding.
 
 If the result is uncertain, **do not repeat the repair**. Check whether the headphones now work and use only `--check` for further USB diagnosis. Even a lost acknowledgment can follow a successful change. If the headphones have a garbled Bluetooth name, you can rename them in Settings once connected.
 
@@ -76,7 +84,7 @@ The cleanup cleared the pending selection and also requested a reset of the retr
 
 ## Scope and testing
 
-Both versions require the Solo Pro USB interface, controller **1.9.12**, audio **4A394**, the startup pattern and the recorded update status. The current selection must be `01`. The same pending byte in `02`–`FE` must appear twice before approval and again afterward. Only `AE` has a confirmed recovery. Neither tool clears `00`, `01` or `FF`. There is no force option.
+Both versions require the Solo Pro USB interface, controller **1.9.12**, audio **4A394**, the startup pattern and the recorded update status. The active slot (`00` or `01`) and pending byte (`02`–`FE`) must match across two reads before approval and a third read before cleanup. Neither tool clears a pending value of `00`, `01` or `FF`. There is no force option.
 
 Run the native offline tests with a C11 compiler. The Python tests are separate and need only Python 3.10 or newer. Neither suite opens USB.
 

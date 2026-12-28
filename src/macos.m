@@ -121,10 +121,10 @@ static Result exchange(void *context, Request req, uint8_t seq, double cue, Repl
     return OK;
 }
 
-static bool confirm(void *context, uint8_t pending) {
+static bool confirm(void *context, Selection selection) {
     USB *u = context;
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return false;
-    if (!confirmPending(stdin, stdout, pending)) return false;
+    if (!confirmSelection(stdin, stdout, selection)) return false;
     u->permission = true;
     return true;
 }
@@ -173,8 +173,8 @@ int main(int argc, char **argv) {
         if (!repair && !check) {
             puts("Usage: ./solo-pro [--check | --repair | --help]\n"
                  "  --check    Read-only diagnosis (default)\n"
-                 "  --repair   Diagnose, confirm the observed value, then try one update cleanup\n"
-                 "             Values other than AE require an extra experimental opt-in.\n"
+                 "  --repair   Diagnose, confirm the selection, then try one update cleanup\n"
+                 "             All matches except 01 AE require an extra experimental opt-in.\n"
                  "Beats Solo Pro A1881 only. Review README.md before any change.");
             return argc == 2 && !strcmp(argv[1], "--help") ? 0 : USAGE;
         }

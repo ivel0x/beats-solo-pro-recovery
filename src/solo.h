@@ -17,6 +17,10 @@ typedef struct {
     double at;          // Time of reception in monotonic seconds.
 } Reply;
 
+typedef struct {
+    uint8_t current, pending;
+} Selection;
+
 typedef enum { IGNORE, BAD_REPORT, RECEIVED } Parsed;
 typedef enum { OK, TIMEOUT, FAILED, LATE } Result;
 typedef enum { SUCCESS = 0, UNAVAILABLE = 1, MATCH = 2, STOP = 3,
@@ -37,10 +41,10 @@ typedef struct {
     double (*now)(void *);
     void (*waitUntil)(void *, double);
     bool (*connected)(void *);
-    bool (*confirm)(void *, uint8_t pending);
+    bool (*confirm)(void *, Selection selection);
     Result (*exchange)(void *, Request, uint8_t, double cue, Reply *);
 } Link;
 
 Outcome runSession(Link *link, bool repair);
-bool confirmPending(FILE *in, FILE *out, uint8_t pending);
+bool confirmSelection(FILE *in, FILE *out, Selection selection);
 #endif

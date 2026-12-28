@@ -55,24 +55,24 @@ Install the same `hidapi` package on all three platforms. The script imports `hi
 
 ## Results and risks
 
-The read-only check may take about 80 seconds. It requires the expected USB interface, report sizes, firmware, startup pattern and update status. Two timed readings must show current `01` and the same pending byte in `02`–`FE`. A changing value, a pending target of `00` or `01`, no pending selection (`FF`) or an inconclusive result means **stop**.
+The read-only check may take about 80 seconds. It requires the expected USB interface, report sizes, firmware, startup pattern and update status. Two timed readings must agree on both the active slot (`00` or `01`) and the pending byte (`02`–`FE`). A changing value, a pending target of `00` or `01`, no pending selection (`FF`) or an inconclusive result means **stop**.
 
-In the terminal, exit code `2` means the read-only check matched `01 AE`, the only confirmed case. Code `6` means a **potential match** with a different unexpected byte. Invalid arguments return `64`. See [all terminal exit codes](technical-notes.md#command-results).
+In the terminal, exit code `2` means the read-only check matched `01 AE`, the only confirmed case. Code `6` means a **potential match** with another combination, including `00 92` or `00 AE`. Invalid arguments return `64`. See [all terminal exit codes](technical-notes.md#command-results).
 
 **The repair is experimental and could leave the headphones unusable.** It changes saved update and retry state. There is no undo. Only consider it after reading the [case report](case-report.md) and [safeguards](technical-notes.md), if the headphones have the same symptoms and no real update is running.
 
 In the window, select **Check headphones**. An exact or potential match enables **Review repair…**. In a terminal, replace `--check` with `--repair` in the command you used. The program checks again before asking for approval.
 
 - For `01 AE`, type `CLEAR AE` to approve one attempt.
-- For a potential match, review the extra warning in the window or type `EXPERIMENTAL` in the terminal. Then type the exact confirmation shown for your pending byte, such as `CLEAR B7` for `01 B7`. No recovery has been verified for these other values.
+- For a potential match, accept the extra warning in the window or type `EXPERIMENTAL` in the terminal. Then type the exact confirmation shown. For `01 B7` the phrase is `CLEAR B7`. For slot `00` include both bytes, such as `CLEAR 00 92` for `00 92`. We have no confirmed recovery for slot `00` and cannot say if it will stay active across a restart.
 - Cancel or leave a prompt empty to decline. The tool stops if the selections change when it rechecks them.
 
 After approval it rechecks the device and waits for a fresh startup signal. It uses the original open device handle and verifies the USB path. A slow device lookup can use up the [46–81 ms timing window](technical-notes.md#timing-and-outcome). If the timing check fails, the script stops before sending the cleanup.
 
-The port can send one cleanup per attempt. Leave the cable in place until the result appears. If the result is uncertain, **do not repeat the repair**. Try normal pairing and audio after unplugging and folding. Only use read-only checks for further diagnosis.
+The port can send one cleanup per attempt. Leave the cable in place until the result appears. Verification requires three fast readings of the original slot with pending `FF` (`00 FF` or `01 FF`). A slot change makes the outcome uncertain. If the result is uncertain, **do not repeat the repair**. Try normal pairing and audio after unplugging and folding. Only use read-only checks for further diagnosis.
 
 ## What we tested
 
-The [offline tests](../tests/test_python.py) compare the report bytes with the original Mac procedure. They cover all 256 pending values, changes between readings, confirmation, terminal exit codes, backend selection, duplicate device listings, stray replies, expired update status, timing and failed verification. They need no HID library or connected device. The window test uses simulated headphones and skips automatically if Tk or a display is unavailable.
+The [offline tests](../tests/test_python.py) compare the report bytes with the original Mac procedure. They cover all 256 pending values on both slots, changes between readings, confirmation, terminal exit codes, backend selection, duplicate device listings, stray replies, expired update status, timing and failed verification. They need no HID library or connected device. The window test uses simulated headphones and skips automatically if Tk or a display is unavailable.
 
 We ran offline tests on macOS and in a Linux x86-64 container. We simulated the coarse Windows clock and have not tested on Windows. **The Python port remains untested on physical headphones.**

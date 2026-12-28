@@ -29,6 +29,6 @@ The Bluetooth name was garbled when the headphones reappeared. The firmware keep
 
 ## Would this work for another pair?
 
-The [macOS utility](../README.md) starts with a read-only diagnosis. We have one confirmed recovery for `01 AE`, using the original one-use native macOS implementation. A different, repeatable unexpected pending byte on the same builds may produce similar symptoms. The public tools label that result a **potential match** and require separate consent. The [Python port](python.md) remains untested on headphones. Read-only results from other pairs would help us understand which values occur.
+The [macOS utility](../README.md) starts with a read-only diagnosis. We have one confirmed recovery for `01 AE`, using the original one-use native macOS implementation. Another [Solo Pro owner reported `00 92`](https://github.com/theProject/operation-solo/issues/1#issuecomment-8130007958) on the same builds. The tools treat that combination and all other eligible readings outside `01 AE` as a **potential match** and require extra consent. Recovery with active slot `00` remains unverified. The [Python port](python.md) remains untested on headphones.
 
 For the specific timings, limits and refusal conditions, see the [technical notes](technical-notes.md).

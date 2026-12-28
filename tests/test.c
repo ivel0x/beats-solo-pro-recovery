@@ -14,12 +14,12 @@ static const uint8_t knownClear[64] = {
     2,0xff,0xb2,13,0,0x6d,0x22,0x11,0xde,2,0x5f,0xb9,0x4f,0xc6
 };
 
-static bool approve(uint8_t pending, const char *answer) {
+static bool approve(uint8_t current, uint8_t pending, const char *answer) {
     FILE *in = tmpfile(), *out = tmpfile();
     assert(in && out);
     fputs(answer, in);
     rewind(in);
-    bool approved = confirmPending(in, out, pending);
+    bool approved = confirmSelection(in, out, (Selection){current, pending});
     fclose(in);
     fclose(out);
     return approved;
@@ -61,25 +61,36 @@ static void wireTests(void) {
     assert(parseReply(CLEAR_PENDING, 0x6d, p, 13, &out) == BAD_REPORT);
     p[5] = 0x23; p[4] = 1; seal(p);
     assert(parseReply(CLEAR_PENDING, 0x6d, p, 13, &out) == IGNORE);
-    assert(approve(0xae, "CLEAR AE\n"));
-    assert(!approve(0xae, "clear ae\n") && !approve(0xae, "CLEAR AE \n"));
-    assert(!approve(0xae, "") && !approve(0xae, "CLEAR AE"));
-    assert(!approve(0xae, "CLEAR B7\n"));
-    assert(!approve(0xb7, "CLEAR B7\n"));
-    assert(!approve(0xb7, "EXPERIMENTAL\nCLEAR AE\n"));
-    assert(!approve(0xb7, "EXPERIMENTAL\nCLEAR b7\n"));
-    assert(!approve(0xb7, "EXPERIMENTAL\n"));
-    assert(approve(0xb7, "EXPERIMENTAL\nCLEAR B7\n"));
-    assert(approve(2, "EXPERIMENTAL\nCLEAR 02\n"));
-    assert(!approve(0xff, "EXPERIMENTAL\nCLEAR FF\n"));
+    assert(approve(1, 0xae, "CLEAR AE\n"));
+    assert(!approve(1, 0xae, "clear ae\n") && !approve(1, 0xae, "CLEAR AE \n"));
+    assert(!approve(1, 0xae, "") && !approve(1, 0xae, "CLEAR AE"));
+    assert(!approve(1, 0xae, "CLEAR B7\n"));
+    assert(!approve(1, 0xb7, "CLEAR B7\n"));
+    assert(!approve(1, 0xb7, "EXPERIMENTAL\nCLEAR AE\n"));
+    assert(!approve(1, 0xb7, "EXPERIMENTAL\nCLEAR b7\n"));
+    assert(!approve(1, 0xb7, "EXPERIMENTAL\n"));
+    assert(approve(1, 0xb7, "EXPERIMENTAL\nCLEAR B7\n"));
+    assert(approve(1, 2, "EXPERIMENTAL\nCLEAR 02\n"));
+    assert(!approve(1, 0xff, "EXPERIMENTAL\nCLEAR FF\n"));
+    assert(approve(0, 0x92, "EXPERIMENTAL\nCLEAR 00 92\n"));
+    assert(!approve(0, 0x92, "CLEAR 00 92\n"));
+    assert(!approve(0, 0x92, "EXPERIMENTAL\nCLEAR 92\n"));
+    assert(!approve(0, 0x92, "EXPERIMENTAL\nCLEAR 01 92\n"));
+    assert(!approve(0, 0x92, "EXPERIMENTAL\nCLEAR 00 AE\n"));
+    assert(!approve(0, 0xae, "CLEAR AE\n"));
+    assert(!approve(0, 0xae, "CLEAR 00 AE\n"));
+    assert(approve(0, 0xae, "EXPERIMENTAL\nCLEAR 00 AE\n"));
+    assert(!approve(2, 0x92, "EXPERIMENTAL\nCLEAR 92\n"));
+    assert(!approve(0, 1, "EXPERIMENTAL\nCLEAR 00 01\n"));
 }
 
 typedef enum {
-    ORIGINAL, HEALTHY, CHANGED_EARLY, CHANGED_LATE, OTHER_ACTIVE,
+    ORIGINAL, HEALTHY, CHANGED_EARLY, CHANGED_LATE, SLOT_EARLY, SLOT_LATE,
     BAD_MCU, BAD_AUDIO, CLOSED, SILENT, FAST_OPEN, DROP_FIRST_READ,
     DIFFERENT_STATUS, STATUS_TIMEOUT, DECLINE, SWAP, CHANGED_MCU, CHANGED_AUDIO,
     CHANGED_STATUS, CHANGED_SELECTION, STALE_STATUS, LATE_WAKE, GONE_BEFORE_WRITE,
-    LOST_ACK, IO_ERROR, UNCHANGED, GONE_AFTER_WRITE, SLOW_AFTER, BAD_LAST, CLOSED_AFTER
+    LOST_ACK, IO_ERROR, UNCHANGED, GONE_AFTER_WRITE, SLOW_AFTER, BAD_LAST, CLOSED_AFTER,
+    SLOT_AFTER, SLOT_LAST
 } Case;
 
 typedef struct {
@@ -88,7 +99,7 @@ typedef struct {
     bool confirmed, gone, sequences[256];
     int prompts, writes, versions, transfers, verification, hingeReads;
     unsigned statusOffset;
-    uint8_t pending;
+    uint8_t current, pending;
 } Fake;
 
 static double fakeNow(void *ctx) { return ((Fake *)ctx)->time; }
@@ -101,10 +112,11 @@ static void fakeWait(void *ctx, double until) {
         if (f->scenario == GONE_BEFORE_WRITE) f->gone = true;
     }
 }
-static bool fakeConfirm(void *ctx, uint8_t pending) {
+static bool fakeConfirm(void *ctx, Selection selection) {
     Fake *f = ctx;
     assert(f->versions == 2 && f->transfers == 1 && !f->writes);
-    assert(pending == f->pending && pending >= 2 && pending <= 0xfe);
+    assert(selection.current == f->current && selection.pending == f->pending);
+    assert(f->current <= 1 && f->pending >= 2 && f->pending <= 0xfe);
     f->prompts++;
     f->time += 30; // A user pause must not carry a stale cue across the prompt.
     if (f->scenario == SWAP) f->gone = true;
@@ -148,7 +160,9 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, Repl
     case AUDIO_VERSION: {
         const uint8_t prefix[] = {40,0,192,150,51,179,149,55,4,0,181,0};
         memcpy(data, prefix, sizeof prefix);
-        data[24] = c == OTHER_ACTIVE ? 0 : 1;
+        data[24] = f->current;
+        if ((c == SLOT_EARLY && f->versions == 1) || (c == SLOT_LATE && f->confirmed))
+            data[24] ^= 1;
         data[25] = f->pending;
         if (c == HEALTHY || (c == CHANGED_SELECTION && f->confirmed)) data[25] = 0xff;
         if ((c == CHANGED_EARLY && f->versions == 1) || (c == CHANGED_LATE && f->confirmed))
@@ -156,6 +170,7 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, Repl
         if (c == BAD_AUDIO || (c == CHANGED_AUDIO && f->confirmed)) data[10]++;
         if (f->writes) {
             f->verification++;
+            if (c == SLOT_AFTER || (c == SLOT_LAST && f->verification == 3)) data[24] ^= 1;
             data[25] = c == UNCHANGED || (c == BAD_LAST && f->verification == 3) ? f->pending : 0xff;
             if (c == SLOW_AFTER) delay = .19;
         } else {
@@ -202,8 +217,9 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, Repl
 }
 
 static int count;
-static void simulate(Case c, bool repair, Outcome expected, int writes, unsigned offset, uint8_t pending) {
-    Fake f = {.scenario=c, .statusOffset=offset, .pending=pending};
+static void simulate(Case c, bool repair, Outcome expected, int writes, unsigned offset,
+                     uint8_t current, uint8_t pending) {
+    Fake f = {.scenario=c, .statusOffset=offset, .current=current, .pending=pending};
     FILE *log = tmpfile();
     assert(log);
     Link link = {&f, log, fakeNow, fakeWait, fakeConnected, fakeConfirm, fakeExchange};
@@ -215,12 +231,18 @@ static void simulate(Case c, bool repair, Outcome expected, int writes, unsigned
         assert(false);
     }
     if (expected == SUCCESS && writes) assert(f.verification == 3);
-    if (!repair || c == CHANGED_EARLY || pending < 2 || pending == 0xff) assert(!f.prompts);
-    if (c == CHANGED_LATE) assert(f.prompts == 1);
-    if (actual == MATCH || actual == POSSIBLE || (c == DIFFERENT_STATUS && offset == 21)) {
+    if (!repair || c == CHANGED_EARLY || c == SLOT_EARLY || current > 1 ||
+        pending < 2 || pending == 0xff) assert(!f.prompts);
+    if (c == CHANGED_LATE || c == SLOT_LATE) assert(f.prompts == 1);
+    if (actual == MATCH || actual == POSSIBLE || (c == DIFFERENT_STATUS && offset == 21) ||
+        (actual == SUCCESS && writes) || c == SLOT_AFTER || c == SLOT_LAST || c == LOST_ACK) {
         char text[2048] = {0};
         rewind(log);
         assert(fread(text, 1, sizeof text - 1, log) > 0);
+        if (actual == SUCCESS) assert(strstr(text, current ? "three 01 FF" : "three 00 FF"));
+        if (c == LOST_ACK) assert(strstr(text, current ? "show 01 FF" : "show 00 FF"));
+        if (c == SLOT_AFTER || c == SLOT_LAST)
+            assert(strstr(text, "Active slot changed") && strstr(text, "Do not repeat"));
         if (actual == MATCH) assert(strstr(text, "Matched the 01 AE"));
         if (actual == POSSIBLE) assert(strstr(text, "Potential match") && strstr(text, "Experimental"));
         assert(strstr(text, c == DIFFERENT_STATUS ? " 21=FE (expected FF)" : " 21=FF"));
@@ -231,39 +253,51 @@ static void simulate(Case c, bool repair, Outcome expected, int writes, unsigned
 }
 
 static void scenario(Case c, bool repair, Outcome expected, int writes, unsigned offset) {
-    simulate(c, repair, expected, writes, offset, 0xae);
+    simulate(c, repair, expected, writes, offset, 1, 0xae);
 }
 
 int main(void) {
     wireTests();
-    for (unsigned p = 0; p <= 255; p++) {
-        bool eligible = p >= 2 && p < 255;
-        Outcome check = p < 2 ? STOP : p == 255 ? SUCCESS : p == 0xae ? MATCH : POSSIBLE;
-        simulate(ORIGINAL, false, check, 0, 0, p);
-        simulate(ORIGINAL, true, p < 2 ? STOP : SUCCESS, eligible, 0, p);
+    for (unsigned current = 0; current <= 1; current++) {
+        for (unsigned p = 0; p <= 255; p++) {
+            bool eligible = p >= 2 && p < 255;
+            Outcome check = current == 1 && p == 0xae ? MATCH : POSSIBLE;
+            if (!eligible) check = p == 255 ? SUCCESS : STOP;
+            simulate(ORIGINAL, false, check, 0, 0, current, p);
+            simulate(ORIGINAL, true, p < 2 ? STOP : SUCCESS, eligible, 0, current, p);
+        }
     }
+    simulate(ORIGINAL, true, STOP, 0, 0, 2, 0x92);
+    simulate(ORIGINAL, true, STOP, 0, 0, 0xff, 0xae);
+    simulate(DECLINE, true, CANCELED, 0, 0, 0, 0x92);
     scenario(DROP_FIRST_READ, true, SUCCESS, 1, 0);
     scenario(HEALTHY, false, SUCCESS, 0, 0);
     scenario(HEALTHY, true, SUCCESS, 0, 0);
     scenario(DECLINE, true, CANCELED, 0, 0);
     Case refused[] = {BAD_MCU,BAD_AUDIO,CLOSED,SILENT,FAST_OPEN,CHANGED_EARLY,
-                      CHANGED_LATE,CHANGED_SELECTION,OTHER_ACTIVE,STATUS_TIMEOUT,SWAP,CHANGED_MCU,
+                      CHANGED_LATE,CHANGED_SELECTION,SLOT_EARLY,SLOT_LATE,STATUS_TIMEOUT,SWAP,CHANGED_MCU,
                       CHANGED_AUDIO,STALE_STATUS,LATE_WAKE,GONE_BEFORE_WRITE};
     for (size_t i = 0; i < sizeof refused / sizeof *refused; i++) {
         scenario(refused[i], true, STOP, 0, 0);
-        simulate(refused[i], true, STOP, 0, 0, 0xb7);
+        simulate(refused[i], true, STOP, 0, 0, 1, 0xb7);
+        simulate(refused[i], true, STOP, 0, 0, 0, 0x92);
     }
-    simulate(DIFFERENT_STATUS, false, STOP, 0, 21, 0xb7);
-    simulate(CHANGED_STATUS, true, STOP, 0, 21, 0xb7);
-    simulate(LOST_ACK, true, UNCERTAIN, 1, 0, 0xb7);
+    simulate(DIFFERENT_STATUS, false, STOP, 0, 21, 1, 0xb7);
+    simulate(CHANGED_STATUS, true, STOP, 0, 21, 1, 0xb7);
+    simulate(LOST_ACK, true, UNCERTAIN, 1, 0, 1, 0xb7);
     unsigned fields[] = {1,2,17,18,19,20,21,22,23,24};
     for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
         scenario(DIFFERENT_STATUS, true, STOP, 0, fields[i]);
         scenario(CHANGED_STATUS, true, STOP, 0, fields[i]);
+        simulate(DIFFERENT_STATUS, true, STOP, 0, fields[i], 0, 0x92);
+        simulate(CHANGED_STATUS, true, STOP, 0, fields[i], 0, 0x92);
     }
-    Case uncertain[] = {LOST_ACK,IO_ERROR,UNCHANGED,GONE_AFTER_WRITE,SLOW_AFTER,BAD_LAST,CLOSED_AFTER};
-    for (size_t i = 0; i < sizeof uncertain / sizeof *uncertain; i++)
+    Case uncertain[] = {LOST_ACK,IO_ERROR,UNCHANGED,GONE_AFTER_WRITE,SLOW_AFTER,BAD_LAST,
+                        CLOSED_AFTER,SLOT_AFTER,SLOT_LAST};
+    for (size_t i = 0; i < sizeof uncertain / sizeof *uncertain; i++) {
         scenario(uncertain[i], true, UNCERTAIN, 1, 0);
+        simulate(uncertain[i], true, UNCERTAIN, 1, 0, 0, 0x92);
+    }
     printf("Passed protocol checks and %d offline sessions. No USB hardware used.\n", count);
     return 0;
 }
