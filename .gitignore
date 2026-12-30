@@ -6,6 +6,7 @@
 /core
 # Keep personal diagnostics, installers and firmware out of commits.
 *.log
+solo-pro-*.txt
 *.zip
 *.dmg
 *.pkg

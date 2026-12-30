@@ -7,10 +7,12 @@ On that pair, clearing a stuck firmware update state brought Bluetooth back in a
 > [!IMPORTANT]
 > **The one confirmed recovery was for `01 AE` using our original native macOS code.** The public [Mac utility](solo-pro) uses the same cleanup request with extra checks. We tested this release offline with simulated devices. All other eligible combinations, including every case with active slot `00`, require extra experimental consent.
 >
-> **[Python convenience script](solo_pro.py) — untested on headphones.** We included it for people on Windows, Linux or macOS who want a no-compiler option. All Python checks so far have used simulations. [Python instructions](docs/python.md)
+> **[Python convenience script](solo_pro.py) — repair unverified on headphones.** We included it for people on Windows, Linux or macOS who want a no-compiler option. Our own Python testing has used simulations. [Python instructions](docs/python.md)
 
 > [!WARNING]
 > Both versions are experimental. A write could interrupt an update or leave the headphones unusable. There is no undo function. **Do not try either repair on working headphones.**
+
+If a check stops or the hinge reading looks wrong, [run the read-only timing test and save a log](#usb-diagnostics-and-github-issues).
 
 ## Native macOS utility
 
@@ -36,6 +38,8 @@ The launcher compiles the source locally. It needs no administrator privileges, 
 | `Matched the 01 AE case twice during startup.` | This matches the one confirmed case. Consider repair only if the headphones also fail to pair and make repeating taps. |
 | `Potential match` | The same active slot and unexpected pending value appeared twice, for example `00 92`. We have no confirmed recovery for that combination. Review the extra risks below. |
 | `No firmware selection pending.` | Leave the update state alone. A different issue may still prevent pairing. |
+| `Controller reports closed (00)` | The controller answered. Fully unfold both cups. If they're already open, run `--diagnose`. |
+| `Controller hinge timed out` | The tool did not receive a valid hinge reply in time. The hinge state is unknown. Run `--diagnose` to check for delayed replies. |
 | Changing selections, an unsupported build or a different update status | Stop. The readings do not meet the checks for this procedure. |
 | Inconclusive or no supported USB interface | Check the model, use a data cable, connect directly to the Mac and unfold both cups. You can repeat the read-only check. |
 
@@ -62,9 +66,9 @@ Let the checks finish. For a **potential match**, the unexpected value could hav
 2. Wait for the result. **An acknowledgment alone does not establish recovery.** USB verification also requires three fast replies with the original active slot and pending value `FF`. For `00 92` all three must show `00 FF`. A slot change makes the outcome uncertain.
 3. When the program finishes, unplug the cable, fold the cups for 10 seconds and reopen them near your phone. If needed, hold the left mode button for five seconds. Check pairing, playback in both ears and reconnection after folding.
 
-If the result is uncertain, **do not repeat the repair**. Check whether the headphones now work and use only `--check` for further USB diagnosis. Even a lost acknowledgment can follow a successful change. If the headphones have a garbled Bluetooth name, you can rename them in Settings once connected.
+If the result is uncertain, **do not repeat the repair**. Check whether the headphones now work and use only read-only checks for further USB diagnosis. Even a lost acknowledgment can follow a successful change. If the headphones have a garbled Bluetooth name, you can rename them in Settings once connected.
 
-## Optional Python script · untested on hardware
+## Optional Python script · repair unverified on hardware
 
 [One Python file](solo_pro.py) includes a terminal mode and an optional Tkinter window. With [uv](https://docs.astral.sh/uv/guides/scripts/) installed, run this from the repository folder for a read-only check.
 
@@ -73,6 +77,27 @@ uv run --no-build --python 3.12 --script solo_pro.py --check
 ```
 
 Use `--gui` instead of `--check` for the window. This uses the prebuilt `hidapi` package. [Setup with standard Python, including Windows commands and limitations](docs/python.md).
+
+## USB diagnostics and GitHub issues
+
+Keep both cups unfolded and still. Close other USB tools. Allow about 90 seconds. Choose the command for the version you already installed, or use **Diagnose USB** in the Python window.
+
+| Setup | Read-only timing test |
+| --- | --- |
+| Native macOS | `sh ./solo-pro --diagnose` |
+| Windows PowerShell with the documented Python environment | `.\.venv\Scripts\python.exe solo_pro.py --diagnose` |
+| Linux or macOS with the documented Python environment | `.venv/bin/python solo_pro.py --diagnose` |
+| Python via uv on any platform | `uv run --no-build --python 3.12 --script solo_pro.py --diagnose` |
+
+The test records how often the controller reports open, closed or no reply. It waits up to five seconds per read and flags controller hinge replies beyond the normal 1.85-second limit. When the controller reports open and the audio chip returns `00`, the test compares version reads at several delays. This test cannot authorize a repair or change its timing. [How to interpret the readings](docs/technical-notes.md#reading-a-usb-log)
+
+**To share a log**
+
+1. In a terminal, `--diagnose` saves a new `solo-pro-*.txt` in the folder you ran it from. To capture a normal check, run `--check --log`. Logging is also available during an independently chosen repair. **Never repeat a repair to get a log.**
+2. In the window, use **Save log…** after a run and choose a folder. Save before starting another run or closing the window.
+3. Review the text file, then drag it into a [GitHub issue](https://github.com/ivel0x/beats-solo-pro-recovery/issues). Include the model, symptoms, OS and whether the cups stayed open. If you already tried a repair, mention what happened to Bluetooth and audio after folding.
+
+The tool never uploads anything. Logs include the tool mode, platform, relative timings, selected USB readings and result. They omit raw packets, serial numbers, Bluetooth addresses, device names, local file paths and anything typed at a confirmation prompt.
 
 ## What went wrong?
 
@@ -95,7 +120,5 @@ sh tests/run.sh
 ```sh
 python3 -B -m unittest discover -s tests -p test_python.py
 ```
-
-If you report a result, include the model, firmware numbers, current and pending values, the `Update status (offset=value)` line if shown, symptoms and whether pairing survived a fold cycle. Omit serial numbers, Bluetooth addresses, personal device names and full system reports.
 
 Independent community project. Apple and Beats have not endorsed it. The original code and documentation are available under the [MIT license](LICENSE).

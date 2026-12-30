@@ -3,11 +3,11 @@
 # requires-python = ">=3.10"
 # dependencies = ["hidapi==0.16.0"]
 # ///
-"""Optional Python port for Beats Solo Pro A1881. UNTESTED ON HEADPHONES.
+"""Optional Python port for Beats Solo Pro A1881. REPAIR UNVERIFIED ON HEADPHONES.
 
 The original successful repair used native macOS code. This independent
-convenience script has only been tested offline. Read README.md first.
-Run with --check (default), --gui or --repair. Requires Python 3.10+
+convenience script has only been tested offline by the maintainers. Read README.md first.
+Run with --check (default), --diagnose, --gui or --repair. Requires Python 3.10+
 and the prebuilt hidapi package. No native build tools required.
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 
-NOTICE = ("Python convenience port — UNTESTED ON HEADPHONES.\n"
+NOTICE = ("Python repair — UNVERIFIED ON HEADPHONES.\n"
           "The one confirmed repair used the original native macOS program.")
 RISK = ("Only proceed if pairing fails and the headphones tap repeatedly. "
         "Close other USB tools. Stop if any update is running. "
@@ -49,10 +49,37 @@ READS = {
 CLEAR_SEQ = 0x6D
 CLEAR_REPORT = bytes.fromhex("02 FF B2 0D 00 6D 22 11 DE 02 5F B9 4F C6").ljust(64, b"\0")
 DELAYS = (.90, 1.40, 1.65, .73, 1.26, .95)
+READ_LIMIT = 1.85
+DIAGNOSTIC_LIMIT = 5.0
+PROBE_MS = (50, 25, 100)  # Version reads only. Never used to schedule cleanup.
+TRACE_LABELS = {"controller": "controller_version", "open": "controller_hinge",
+                "hinge": "audio_hinge", "version": "audio_version",
+                "status": "update_status", "cleanup": "cleanup"}
 
 
 class Stop(Exception):
     """A device, protocol, or timing prerequisite was not satisfied."""
+
+
+class Report:
+    """Collect tool messages and selected fields in memory, never stdin or raw HID data."""
+
+    def __init__(self, mode):
+        system = {"darwin": "macOS", "win32": "Windows", "linux": "Linux"}.get(sys.platform, "other")
+        if sys.platform == "win32" and hasattr(sys, "getwindowsversion"):
+            system += f" build {sys.getwindowsversion().build}"
+        python = ".".join(map(str, sys.version_info[:3]))
+        backend = "hidraw" if sys.platform.startswith("linux") else "hid"
+        self.lines = ["Solo Pro A1881 | USB report v1",
+                      f"mode={mode} platform={system} Python={python} backend={backend} expected_hidapi=0.16.0",
+                      "Times are relative to session start. Durations are host round trips."]
+
+    def save(self, directory="."):
+        # Create a new file even if the user repeats the same test immediately.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                         prefix="solo-pro-", suffix=".txt", delete=False) as output:
+            output.write("\n".join(self.lines) + "\n")
+            return os.path.basename(output.name)
 
 
 def selection_text(selection):
@@ -235,6 +262,9 @@ class Session:
         self.seq = 0x20
         self.attempted = False
         self.selection = None  # First eligible pair, retained through verification.
+        self.report = None
+        self.start = self.sent = self.now()
+        self.retries = 0
 
     def now(self):
         # On Windows before Python 3.13, monotonic() can tick in ~16 ms steps.
@@ -265,31 +295,64 @@ class Session:
                     return data, at
         return None, self.now()
 
-    def read(self, kind):
+    def record(self, kind, seq, start, end, result, data=None, cue=None, target=None):
+        if self.report is None:
+            return
+        text = (f"+{start-self.start:.3f}s seq={seq:02X} {TRACE_LABELS[kind]} {result} "
+                f"elapsed_ms={(end-start)*1000:.2f}")
+        if cue is not None:
+            text += f" target_ms={target} after_zero_ms={(start-cue)*1000:.2f}"
+        if data is not None:
+            if kind in ("open", "hinge"):
+                text += f" value={data[0]:02X}"
+            elif kind == "version" and data[:12] == AUDIO_BUILD:
+                text += f" 4A394 current={data[24]:02X} pending={data[25]:02X}"
+        self.report.lines.append(text)
+
+    def read(self, kind, *, timeout=READ_LIMIT, cue=None, target=None):
         self.seq += 1
         if self.seq == CLEAR_SEQ:
             self.seq += 1
         report = read_report(kind, self.seq)
         self.discard_pending()
-        deadline = self.now() + 1.85
-        if self.device.write(report) != len(report):
-            raise Stop("Failed to send a complete status request.")
-        return self.receive(kind, self.seq, deadline)
+        start = self.now()
+        self.sent = start
+        try:
+            if self.device.write(report) != len(report):
+                raise Stop("Failed to send a complete status request.")
+            data, at = self.receive(kind, self.seq, start + timeout)
+        except (Stop, OSError, ValueError, AttributeError):
+            self.record(kind, self.seq, start, self.now(), "failed", cue=cue, target=target)
+            raise
+        self.record(kind, self.seq, start, at, "timeout" if data is None else "ok", data, cue, target)
+        return data, at
 
-    def controller(self):
+    def controller(self, timeout=READ_LIMIT):
         self.check_same()
-        data, _ = self.read("controller")
-        if not data or data[:12] != MCU_BUILD:
+        data, _ = self.read("controller", timeout=timeout)
+        if data is None:
+            raise Stop("Controller version timed out.")
+        if data[:12] != MCU_BUILD:
             raise Stop("Could not verify controller 1.9.12.")
         self.log("Controller 1.9.12 verified.")
 
     def require_open(self):
-        self.check_same()
-        if self.read("open")[0] != b"\x01":
-            raise Stop("Both cups must stay open. Check the USB connection.")
+        while True:
+            self.check_same()
+            data, _ = self.read("open")
+            if data == b"\x01":
+                return
+            if data == b"\x00":
+                raise Stop("Controller reports closed (00). Fully unfold both cups. "
+                           "If already open, run --diagnose.")
+            if not self.retries:
+                raise Stop("Controller hinge timed out after 1.85 s. Hinge state unknown. Run --diagnose.")
+            self.retries -= 1
+            self.log("Controller hinge timed out after 1.85 s. Retrying the read.")
+            self.clock.sleep(.25)
 
-    def version(self):
-        data, at = self.read("version")
+    def version(self, *, cue=None):
+        data, at = self.read("version", cue=cue, target=50)
         if data is None:
             return None, at
         if data[:12] != AUDIO_BUILD:
@@ -297,6 +360,77 @@ class Session:
         current, pending = data[24:26]
         self.log(f"Audio 4A394   ·   current 0x{current:02X}   ·   pending 0x{pending:02X}")
         return (current, pending), at
+
+    def diagnose(self):
+        """Independent, read-only measurements. Never qualify a device for repair here."""
+        self.log("Read-only USB timing test. Keep both cups unfolded for up to about 90 seconds.")
+        self.log("Waiting up to 5 s per read. The normal read limit is 1.85 s.")
+        self.clock.sleep(.38)
+        self.controller(DIAGNOSTIC_LIMIT)
+        end = self.now() + 75
+        opened = closed = missing = late = zeros = audio_missing = 0
+        latencies = []
+        hits = {ms: 0 for ms in PROBE_MS}
+        attempts = hits.copy()
+        for i in range(12):
+            self.clock.sleep(DELAYS[i % len(DELAYS)])
+            if self.now() >= end:
+                break
+            self.check_same()
+            data, at = self.read("open", timeout=DIAGNOSTIC_LIMIT)
+            if data is None:
+                missing += 1
+                self.log(f"{i+1:02}. Controller hinge timeout (5 s). State unknown.")
+                continue
+            elapsed = at - self.sent
+            latencies.append(elapsed * 1000)
+            late += int(elapsed > READ_LIMIT)
+            state = "open (01)" if data[0] else "closed (00)"
+            self.log(f"{i+1:02}. Controller reports {state} in {elapsed*1000:.1f} ms" +
+                     (" (late)." if elapsed > READ_LIMIT else "."))
+            if not data[0]:
+                closed += 1
+                continue
+            opened += 1
+            self.clock.sleep(.38)
+            self.check_same()
+            hinge, cue = self.read("hinge", timeout=DIAGNOSTIC_LIMIT)
+            if hinge != b"\x00":
+                audio_missing += int(hinge is None)
+                self.log("    Audio hinge timeout." if hinge is None else "    Audio hinge 01.")
+                continue
+            # One version read per fresh audio zero. Interleave targets across startup cycles.
+            target = PROBE_MS[zeros % len(PROBE_MS)]
+            zeros += 1
+            self.wait_until(cue + target / 1000)
+            data, _ = self.read("version", timeout=DIAGNOSTIC_LIMIT, cue=cue, target=target)
+            attempts[target] += 1
+            result = "timeout"
+            if data is not None:
+                if data[:12] != AUDIO_BUILD:
+                    raise Stop("Audio firmware differs from 4A394.")
+                hits[target] += 1
+                result = f"4A394 {data[24]:02X} {data[25]:02X}"
+            self.log(f"    Audio hinge 00. Version read {(self.sent-cue)*1000:.1f} ms later "
+                     f"(target {target} ms) returned {result}.")
+
+        self.log(f"Controller hinge checks recorded {opened} open, {closed} closed, "
+                 f"{missing} timeouts and {late} replies beyond 1.85 s.")
+        if latencies:
+            self.log(f"Controller replies took {min(latencies):.1f} to {max(latencies):.1f} ms.")
+        if not opened:
+            raise Stop("No confirmed open reading. Skipped all audio requests.")
+        self.log(f"Audio hinge checks recorded {zeros} zeros, {opened-zeros-audio_missing} ones "
+                 f"and {audio_missing} timeouts.")
+        if zeros:
+            self.log("Version replies per attempt after audio 00")
+            for ms in PROBE_MS:
+                counts = f"{hits[ms]}/{attempts[ms]}" if attempts[ms] else "no samples"
+                self.log(f"    {ms} ms target   {counts}")
+        else:
+            self.log("No audio 00 readings. No version timing comparison was possible.")
+        self.log("Timing samples only. Run a separate --check for a diagnosis.")
+        return 0
 
     def inspect(self, final=False):
         """Return None if clear, True on initial match, or a fresh cue time."""
@@ -328,7 +462,7 @@ class Session:
                 return at
             self.wait_until(at + .050)
             if zero and matches == required:
-                data, status_at = self.read("status")
+                data, status_at = self.read("status", cue=at, target=50)
                 if not data:
                     raise Stop("Update status is unavailable.")
                 fields = []
@@ -346,7 +480,7 @@ class Session:
                     return True
                 expires = min(expires, status_at + 20)
                 continue
-            selection, _ = self.version()
+            selection, _ = self.version(cue=at if zero else None)
             if selection is None:
                 if zero:
                     continue
@@ -389,6 +523,7 @@ class Session:
     def run(self, confirm=None):
         if self.attempted:
             raise Stop("This session already made an attempt.")
+        self.retries = 2 if confirm is None else 0
         self.log("Checking for the startup fault. Keep both cups open.")
         self.clock.sleep(.38)
         if self.inspect() is None:
@@ -417,7 +552,9 @@ class Session:
         self.check_same()
         self.wait_until(cue + .050)
         self.discard_pending()
-        if self.attempted or not .046 <= self.now() - cue <= .081:
+        start = self.now()
+        if self.attempted or not .046 <= start - cue <= .081:
+            self.record("cleanup", CLEAR_SEQ, start, start, "blocked", cue=cue, target=50)
             raise Stop("Missed the timing window. No cleanup sent.")
         self.attempted = True
         ack = False
@@ -427,6 +564,8 @@ class Session:
                 ack = data == b"\xde"
         except (Stop, OSError, ValueError):
             pass  # A lost acknowledgment never authorizes a second request.
+        self.record("cleanup", CLEAR_SEQ, start, self.now(), "ack" if ack else "uncertain",
+                    cue=cue, target=50)
         self.log("Cleanup acknowledged." if ack else "No verified acknowledgment. No retry.")
         self.log("Waiting nine seconds before read-only verification...")
         self.clock.sleep(9)
@@ -441,27 +580,41 @@ class Session:
         return 4
 
 
-def run(log, confirm=None, *, on_match=None):
+def run(log, confirm=None, *, on_match=None, diagnose=False, report=None):
+    if diagnose and confirm is not None:
+        raise ValueError("Diagnostics cannot request a repair.")
+
+    def show(text):
+        if report is not None:
+            report.lines.append(text)
+        log(text)
+
     session = None
     try:
         with usb_device() as (device, same):
-            session = Session(device, same, log)
-            result = session.run(confirm)
-            if on_match and result in (MATCH, POSSIBLE):
+            session = Session(device, same, show)
+            session.report = report
+            result = session.diagnose() if diagnose else session.run(confirm)
+            if on_match and not diagnose and result in (MATCH, POSSIBLE):
                 on_match(session.selection)
     except (Stop, OSError, ValueError, KeyboardInterrupt, AttributeError) as exc:
         if session and session.attempted:
-            log(UNCERTAIN)
-            return 4
-        if isinstance(exc, Stop):
-            log(str(exc))
-        elif isinstance(exc, KeyboardInterrupt):
-            log("Canceled.")
+            if isinstance(exc, Stop):
+                show(str(exc))
+            show(UNCERTAIN)
+            result = 4
         else:
-            log("USB access failed. Check the cable, permissions and other USB applications.")
-        result = 3 if session else 1
+            if isinstance(exc, Stop):
+                show(str(exc))
+            elif isinstance(exc, KeyboardInterrupt):
+                show("Canceled.")
+            else:
+                show("USB access failed. Check the cable, permissions and other USB applications.")
+            result = 3 if session else 1
     if not session or not session.attempted:
-        log("No settings change sent.")
+        show("No settings change sent.")
+    if report is not None:
+        report.lines.append(f"exit={result}")
     return result
 
 
@@ -485,7 +638,7 @@ def gui():
     import textwrap
     try:
         import tkinter as tk
-        from tkinter import ttk, simpledialog, messagebox
+        from tkinter import ttk, simpledialog, messagebox, filedialog
     except ImportError:
         print("Tkinter is missing. Use --check in a terminal or Python with Tk support.")
         return 1
@@ -495,8 +648,8 @@ def gui():
         print("Cannot open a window. Use --check in a terminal.")
         return 1
     root.title("Solo Pro recovery")
-    root.minsize(610, 500)
-    root.geometry("660x550")
+    root.minsize(660, 510)
+    root.geometry("730x590")
     root.configure(background="#eff4f5")
     root.columnconfigure(0, weight=1)
     root.rowconfigure(4, weight=1)
@@ -504,6 +657,7 @@ def gui():
     busy = False
     uncertain = False
     checked_selection = None
+    last_report = None
 
     def label(row, text, size=12, bold=False, bg="#eff4f5", fg="#163548"):
         item = tk.Label(root, text=text, anchor="w", justify="left", fg=fg, bg=bg,
@@ -514,19 +668,23 @@ def gui():
     label(0, "SOLO PRO    /    A1881      •      USB RECOVERY", 12, True).grid_configure(pady=(20, 0))
     label(1, NOTICE, 13, True, "#ffedc5", "#704000").configure(padx=12, pady=10)
     heading = label(2, "Ready to check", 22, True)
-    label(3, "Connect one charged Solo Pro via USB. Leave both cups open. "
-             "The first check is read-only and may take about 80 seconds.", 13)
+    label(3, "Keep both cups open. Start with Check headphones. If a check fails, "
+             "Diagnose USB measures timing without changing settings.", 13)
     log = tk.Text(root, wrap="word", font=("Helvetica", 13), bg="#ffffff", fg="#193d4b",
                   padx=14, pady=12, height=9, width=58, state="disabled", relief="flat")
     log.grid(row=4, column=0, sticky="nsew", padx=24, pady=8)
+    progress = ttk.Progressbar(root, mode="indeterminate")
+    progress.grid(row=5, column=0, sticky="ew", padx=24, pady=(0, 8))
     bar = tk.Frame(root, bg="#eff4f5")
-    bar.grid(row=5, column=0, sticky="ew", padx=24, pady=(4, 20))
-    progress = ttk.Progressbar(bar, mode="indeterminate", length=125)
-    progress.pack(side="left", padx=(0, 10), fill="x", expand=True)
-    check = ttk.Button(bar, text="Check headphones", command=lambda: start(False))
-    repair = ttk.Button(bar, text="Review repair…", state="disabled", command=lambda: start(True))
+    bar.grid(row=6, column=0, sticky="ew", padx=24, pady=(4, 20))
+    check = ttk.Button(bar, text="Check headphones", command=lambda: start("check"))
+    repair = ttk.Button(bar, text="Review repair…", state="disabled", command=lambda: start("repair"))
+    diagnose = ttk.Button(bar, text="Diagnose USB", command=lambda: start("diagnose"))
+    save = ttk.Button(bar, text="Save log…", state="disabled", command=lambda: save_log())
+    check.pack(side="left")
+    diagnose.pack(side="left", padx=8)
+    save.pack(side="left")
     repair.pack(side="right")
-    check.pack(side="right", padx=8)
 
     def show(text):
         log.configure(state="normal")
@@ -534,34 +692,51 @@ def gui():
         log.see("end")
         log.configure(state="disabled")
 
+    def save_log():
+        if busy or last_report is None:
+            return
+        directory = filedialog.askdirectory(parent=root, title="Choose a folder for the last USB log")
+        if directory:
+            try:
+                name = last_report.save(directory)
+                show(f"Saved {name} in the selected folder. Review it before sharing.")
+            except OSError:
+                show("Could not save the log. Choose a writable folder.")
+
     def request_confirmation(selection):
         answer = queue.Queue()
         messages.put(("ask", (selection, answer)))
         return answer.get()
 
-    def worker(change):
+    def worker(mode):
+        report = Report(mode)
+        change = mode == "repair"
         try:
             code = run(lambda text: messages.put(("log", text)),
                        request_confirmation if change else None,
+                       diagnose=mode == "diagnose", report=report,
                        on_match=lambda selection: messages.put(("match", selection)))
         except Exception:
-            messages.put(("log", UNCERTAIN if change else "Check interrupted. No repair requested."))
+            note = UNCERTAIN if change else "Check interrupted. No repair requested."
+            messages.put(("log", note))
             code = 4 if change else 3
-        messages.put(("done", code))
+            report.lines.extend([note, f"exit={code}"])
+        messages.put(("done", (mode, code, report)))
 
-    def start(change):
+    def start(mode):
         nonlocal busy
-        if busy or (change and (uncertain or repair.instate(["disabled"]))):
+        if busy or (mode == "repair" and (uncertain or repair.instate(["disabled"]))):
             return
         busy = True
-        check.configure(state="disabled")
-        repair.configure(state="disabled")
-        heading.configure(text="Checking before repair" if change else "Checking headphones")
+        for button in (check, diagnose, save, repair):
+            button.configure(state="disabled")
+        heading.configure(text={"repair": "Checking before repair", "check": "Checking headphones",
+                                "diagnose": "Measuring USB timing"}[mode])
         progress.start(12)
-        threading.Thread(target=worker, args=(change,)).start()
+        threading.Thread(target=worker, args=(mode,)).start()
 
     def process():
-        nonlocal busy, uncertain, checked_selection
+        nonlocal busy, uncertain, checked_selection, last_report
         while not messages.empty():
             kind, value = messages.get()
             if kind == "log":
@@ -591,16 +766,21 @@ def gui():
                 finally:
                     reply.put(answer)
             else:
+                mode, value, last_report = value
                 busy = False
                 progress.stop()
-                heading.configure(text={0: "Checks complete", 1: "Device unavailable",
+                done = "Timing test complete" if mode == "diagnose" else "Checks complete"
+                heading.configure(text={0: done, 1: "Device unavailable",
                                         MATCH: "Exact match · 01 AE", 3: "Check stopped",
                                         4: "Outcome uncertain", 5: "Canceled",
                                         POSSIBLE: "Potential match · experimental"}[value])
                 check.configure(state="normal")
+                diagnose.configure(state="normal")
+                save.configure(state="normal")
+                show("Save log… exports this run for a GitHub issue. Nothing is uploaded.")
                 if value == 4:
                     uncertain = True
-                if value in (MATCH, POSSIBLE) and not uncertain:
+                if mode == "check" and value in (MATCH, POSSIBLE) and not uncertain:
                     repair.configure(state="normal")
                     show("Review the risks before considering repair.")
         root.after(80, process)
@@ -631,18 +811,39 @@ def main(argv=None):
     parser = ArgumentParser(description=NOTICE, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="read-only check (default)")
+    mode.add_argument("--diagnose", action="store_true",
+                      help="read-only timing test and local GitHub issue log")
     mode.add_argument("--gui", action="store_true", help="open the optional Tkinter window")
     mode.add_argument("--repair", action="store_true",
                       help="confirm the selection and attempt one cleanup. "
                            "All matches except 01 AE require an extra experimental opt-in")
+    parser.add_argument("--log", action="store_true",
+                        help="save a new solo-pro-*.txt log in the current folder")
     args = parser.parse_args(argv)
     if args.gui:
+        if args.log:
+            parser.error("Use Save log in the window.")
         return gui()
     print(NOTICE, flush=True)
+    mode_name = "diagnose" if args.diagnose else ("repair" if args.repair else "check")
+    report = Report(mode_name) if args.log or args.diagnose else None
     if args.repair and not (sys.stdin.isatty() and sys.stdout.isatty()):
-        print("Repair requires an interactive terminal. No change sent.")
-        return 5
-    return run(lambda line: print(line, flush=True), prompt if args.repair else None)
+        note = "Repair requires an interactive terminal. No change sent."
+        print(note)
+        code = 5
+        if report is not None:
+            report.lines.extend([note, "exit=5"])
+    else:
+        code = run(lambda line: print(line, flush=True), prompt if args.repair else None,
+                   diagnose=args.diagnose, report=report)
+    if report is not None:
+        try:
+            name = report.save()
+            print(f"Saved {name} in the current folder. Review before attaching to a GitHub issue.")
+        except OSError:
+            print("Could not save the log. Copy the report below instead.")
+            print("\n".join(report.lines))
+    return code
 
 
 if __name__ == "__main__":

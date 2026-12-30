@@ -2,7 +2,7 @@
 
 This is a record of one repair on an A1881 and an interpretation of its matching 4A394 audio firmware. It is an unofficial procedure. The original repair ran on native macOS code. The public Mac tool uses the same cleanup report as the one-use program. It adds a second matching version read, interactive approval and another full check before the write.
 
-The separate [Python script](python.md) is an **untested convenience port**. We compared its generated reports offline. The physical timings in this document all come from the original Mac investigation.
+The separate [Python script](python.md) is a convenience port. **Its repair remains unverified on headphones.** We compared its generated reports offline. The physical timings in this document all come from the original Mac investigation.
 
 ## Identification
 
@@ -50,6 +50,25 @@ We found no separate meaning for values in `02`–`FE` in the paths reviewed. St
 
 In an earlier comparison on the faulty pair, 6 of 6 version requests sent about 50 ms after a zero worked. None of 6 at about 525 ms worked. The successful cleanup was sent 54.56 ms after a zero, and its reply arrived 328.99 ms after that zero. This is why the tool times the request from a fresh reply instead of using a fixed period.
 
+## Reading a USB log
+
+The report uses elapsed time from the start of the session. Each request has a sequence number (`seq`), a request name, an outcome and the elapsed milliseconds measured by the host. A timeout means no matching response reached the tool before the deadline. Late replies from earlier requests cannot satisfy a later one.
+
+| Log field | Interpretation |
+| --- | --- |
+| `controller_hinge` | The USB controller's view of the cups. `01` means open. `00` means the controller does not see both cups open. A timeout gives no position information. |
+| `audio_hinge` | The audio chip's copy of the hinge state. A zero while the controller reports open can occur during startup. |
+| `audio_version` | A valid 4A394 response includes the active and pending selections. |
+| `target_ms`, `after_zero_ms` | Intended delay and measured host send time after an audio zero. `elapsed_ms` measures the separate request round trip. |
+| `update_status` | The check and repair modes print only the 11 selected fields. The timing test skips this request. |
+| `cleanup` | Only repair mode can send this request. Acknowledgment still requires read-only verification. |
+
+**Regular check.** The normal read deadline is 1.85 seconds. A read-only check can spend up to two additional controller hinge requests per session on timeouts, each after a 250 ms pause with a fresh sequence number. A closed reading, invalid reply or changed device stops the check immediately. Repair mode has no extra hinge retries.
+
+**Timing test.** After verifying controller 1.9.12, `--diagnose` starts up to 12 rounds within 75 seconds. Each read gets up to five seconds. A closed or missing controller reading skips audio queries for that round. Each fresh audio zero after a confirmed open reading leads to a single version request. The tool cycles through 50, 25 and 100 ms targets and reports replies per attempt. The counts describe a small sample. They cannot establish a safe write time. Diagnostics never request a settings change, ask for confirmation or carry timing or selections into a later run.
+
+**Saving reports.** The tool collects the report in memory and writes it after USB work finishes. Each save creates a new text file. The last line records the exit code. A terminal save failure prints the report for copying and preserves the original result.
+
 ## How we interpreted the cause
 
 These offsets refer to the audio firmware image examined for 4A394. They document the reasoning behind the checks. No vendor code or firmware is bundled.
@@ -67,7 +86,7 @@ A reset acknowledgment establishes receipt. We do not know whether the earlier f
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | No pending selection, or cleanup acknowledged and USB checks passed. Read the printed result. |
+| 0 | Timing test completed, no pending selection, or cleanup acknowledged and USB checks passed. Read the printed result. |
 | 1 | Tooling, USB access or session lock unavailable |
 | 2 | Read-only check matched the original `01 AE` case |
 | 3 | A check failed or the result was inconclusive before a write |

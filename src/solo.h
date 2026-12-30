@@ -15,6 +15,7 @@ typedef enum {
 typedef struct {
     uint8_t data[26];   // Response payload only, excluding the status byte.
     double at;          // Time of reception in monotonic seconds.
+    double sent;        // Host send time, also recorded for timeouts.
 } Reply;
 
 typedef struct {
@@ -42,9 +43,12 @@ typedef struct {
     void (*waitUntil)(void *, double);
     bool (*connected)(void *);
     bool (*confirm)(void *, Selection selection);
-    Result (*exchange)(void *, Request, uint8_t, double cue, Reply *);
+    Result (*exchange)(void *, Request, uint8_t, double cue, double timeout, Reply *);
+    FILE *report;       // Optional in-memory trace. No device identifiers or user input.
 } Link;
 
+void say(Link *link, const char *format, ...) __attribute__((format(printf, 2, 3)));
 Outcome runSession(Link *link, bool repair);
+Outcome runDiagnostics(Link *link);
 bool confirmSelection(FILE *in, FILE *out, Selection selection);
 #endif

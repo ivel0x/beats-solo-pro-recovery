@@ -2,10 +2,12 @@
 import io
 import struct
 import sys
+import tempfile
 import time
 import unittest
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from itertools import product
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -38,6 +40,8 @@ class SimulatedHeadset:
         self.writes = []
         self.reads = []
         self.sequences = set()
+        self.opens = 0
+        self.offsets = []
         self.versions = self.statuses = self.proofs = 0
         self.cue = None
         self.events = []
@@ -92,6 +96,11 @@ class SimulatedHeadset:
             if fault == "controller" or (fault == "controller changed" and self.confirmed):
                 data = bytes(26)
         elif command == 0x0432:
+            self.opens += 1
+            if fault == "timeout" or (fault == "first missing" and self.opens == 1):
+                return 64
+            if fault == "late hinge":
+                delay = 2.15
             data = bytes([int(fault != "folded")])
         elif command == 0x1432:
             if fault == "silent":
@@ -115,6 +124,9 @@ class SimulatedHeadset:
             else:
                 self.versions += 1
                 if self.cue is not None:
+                    self.offsets.append(round((self.time - self.cue)*1000))
+                    if fault == "selective" and self.offsets[-1] == 100:
+                        return 64
                     delay = .070
                 if fault == "healthy" or (fault == "cleared" and self.confirmed):
                     data += bytes((self.current, 0xFF))
@@ -397,6 +409,92 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(unit.writes, [app.CLEAR_REPORT])
 
 
+class Diagnostics(unittest.TestCase):
+    def test_hinge_retries_are_for_check_timeouts_only(self):
+        for fault, repair, count, message in [
+                ("folded", False, 1, "reports closed"),
+                ("timeout", False, 3, "timed out"),
+                ("late hinge", False, 3, "timed out"),
+                ("first missing", True, 1, "timed out")]:
+            with self.subTest(fault=fault, repair=repair):
+                unit = SimulatedHeadset(fault)
+                with self.assertRaisesRegex(app.Stop, message):
+                    unit.session.run(unit.confirm if repair else None)
+                self.assertEqual(unit.opens, count)
+                self.assertFalse(unit.writes)
+                self.assertFalse(unit.confirmed)
+        unit = SimulatedHeadset("first missing")
+        self.assertEqual(unit.session.run(), app.MATCH)
+        self.assertEqual(unit.opens, 4)
+        self.assertFalse(unit.writes)
+
+    def test_probe_schedule(self):
+        unit = SimulatedHeadset("selective")
+        unit.session.report = app.Report("diagnose")
+        self.assertEqual(unit.session.diagnose(), 0)
+        self.assertEqual(unit.offsets, [50, 25, 100]*4)
+        self.assertEqual(unit.statuses, 0)
+        self.assertFalse(unit.writes)
+        self.assertIsNone(unit.session.selection)
+        for line in ["50 ms target   4/4", "25 ms target   4/4", "100 ms target   0/4"]:
+            self.assertIn(line, "\n".join(unit.events))
+        self.assertIn("target_ms=100 after_zero_ms=100.00", "\n".join(unit.session.report.lines))
+
+    def test_diagnostics_never_offer_repair(self):
+        for fault, code, result in [
+                ("timeout", 3, "12 timeouts"), ("folded", 3, "12 closed"),
+                ("late hinge", 0, "12 replies beyond 1.85 s"),
+                ("silent", 0, "Audio hinge timeout"), ("healthy", 0, "No audio 00"),
+                ("firmware", 3, "differs"), ("controller", 3, "Could not verify")]:
+            unit = SimulatedHeadset(fault)
+            session_type = app.Session
+            events = []
+            matched = Mock()
+            with self.subTest(fault=fault), \
+                 patch.object(app, "usb_device", return_value=nullcontext((unit, unit.check_same))), \
+                 patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)):
+                self.assertEqual(app.run(events.append, on_match=matched, diagnose=True), code)
+                self.assertIn(result, "\n".join(events))
+                self.assertFalse(unit.writes)
+                self.assertLess(unit.time, 91)
+                matched.assert_not_called()
+                if fault != "late hinge" and fault != "firmware":
+                    self.assertFalse(unit.offsets)
+        with self.assertRaises(ValueError):
+            app.run(print, Mock(), diagnose=True)
+
+    def test_log_output_and_privacy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for mode, code in [("diagnose", 0), ("check", 6), ("repair", 0)]:
+                unit = SimulatedHeadset(current=0, pending=0x92)
+                report = app.Report(mode)
+                session_type = app.Session
+                with patch.object(app, "usb_device", return_value=nullcontext((unit, unit.check_same))), \
+                     patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)):
+                    self.assertEqual(app.run(unit.events.append, unit.confirm if mode=="repair" else None,
+                                             diagnose=mode=="diagnose", report=report), code)
+                name = report.save(folder)
+                text = (Path(folder) / name).read_text(encoding="utf-8")
+                self.assertIn("mode=" + mode, text)
+                self.assertIn("exit=" + str(code), text)
+                self.assertIn("current=00 pending=92", text)
+                self.assertIn("controller_hinge ok elapsed_ms=5.00 value=01", text)
+                self.assertNotIn("CLEAR", text)
+                self.assertNotIn(folder, text)
+                self.assertEqual("cleanup ack" in text, mode=="repair")
+                self.assertEqual(len(unit.writes), int(mode=="repair"))
+            self.assertEqual(len(list(Path(folder).glob("solo-pro-*.txt"))), 3)
+
+    def test_cli_diagnostic_always_saves_even_if_open_fails(self):
+        for args, count in [(["--check"], 0), (["--log"], 1), (["--diagnose"], 1)]:
+            with self.subTest(args=args), redirect_stdout(io.StringIO()) as captured, \
+                 patch.object(app, "usb_device", side_effect=OSError("private-device-path")), \
+                 patch.object(app.Report, "save", side_effect=PermissionError()):
+                self.assertEqual(app.main(args), 1)
+                self.assertEqual(captured.getvalue().count("USB report v1"), count)
+                self.assertNotIn("private-device-path", captured.getvalue())
+
+
 class CommandLine(unittest.TestCase):
     def test_dynamic_prompt(self):
         for selection, answers, expected in [
@@ -416,6 +514,7 @@ class CommandLine(unittest.TestCase):
 
     def test_usage_and_help(self):
         for args, code in [(["--chekc"], 64), (["--repair", "--check"], 64),
+                           (["--diagnose", "--repair"], 64), (["--gui", "--log"], 64),
                            (["--rep"], 64), (["--help"], 0)]:
             with self.subTest(args=args), patch.object(app, "usb_device") as usb:
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
@@ -452,7 +551,7 @@ class Window(unittest.TestCase):
     def test_review_close_and_uncertain_result(self):
         try:
             import tkinter as tk
-            from tkinter import messagebox, simpledialog, ttk
+            from tkinter import messagebox, simpledialog, ttk, filedialog
         except ImportError:
             self.skipTest("Tkinter unavailable")
         try:
@@ -463,7 +562,8 @@ class Window(unittest.TestCase):
         self.addCleanup(root.destroy)
 
         # Exercise the real worker, checks, queue and consent logic with fake USB.
-        units = iter([SimulatedHeadset(), SimulatedHeadset("cancel"),
+        units = iter([SimulatedHeadset(), SimulatedHeadset("late hinge"),
+                      SimulatedHeadset(), SimulatedHeadset("cancel"),
                       SimulatedHeadset(pending=0xB7), SimulatedHeadset(pending=0xFE),
                       SimulatedHeadset(current=0, pending=0x92), SimulatedHeadset(pending=0x92),
                       SimulatedHeadset(pending=0xB7), SimulatedHeadset(pending=0xB7),
@@ -487,7 +587,7 @@ class Window(unittest.TestCase):
 
         def exercise_window():
             bar = next(w for w in root.winfo_children() if isinstance(w, tk.Frame))
-            check, repair = [w for w in bar.winfo_children() if isinstance(w, ttk.Button)]
+            check, repair, diagnose, save = [w for w in bar.winfo_children() if isinstance(w, ttk.Button)]
             log = next(w for w in root.winfo_children() if isinstance(w, tk.Text))
 
             def finish():
@@ -498,6 +598,22 @@ class Window(unittest.TestCase):
                     time.sleep(.005)
 
             self.assertTrue(repair.instate(["disabled"]))
+            self.assertTrue(save.instate(["disabled"]))
+            check.invoke()
+            finish()
+            self.assertTrue(repair.instate(["!disabled"]))
+            diagnose.invoke()
+            self.assertTrue(save.instate(["disabled"]))
+            finish()
+            self.assertTrue(repair.instate(["disabled"]))
+            self.assertFalse(active.writes)
+            save.invoke()
+            report, = Path(folder).glob("solo-pro-*.txt")
+            contents = report.read_text(encoding="utf-8")
+            self.assertIn("mode=diagnose", contents)
+            self.assertIn("2150.00", contents)
+            self.assertNotIn("Matched the 01 AE", contents)
+            self.assertNotIn(folder, contents)
             # The original case goes straight to the value-specific prompt.
             check.invoke()
             finish()
@@ -555,7 +671,9 @@ class Window(unittest.TestCase):
             finish()
             self.assertTrue(repair.instate(["disabled"]))
 
-        with (patch.object(tk, "Tk", return_value=root),
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(filedialog, "askdirectory", return_value=folder),
+              patch.object(tk, "Tk", return_value=root),
               patch.object(root, "mainloop", exercise_window),
               patch.object(app, "usb_device", next_device),
               patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)),

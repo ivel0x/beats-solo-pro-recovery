@@ -1,7 +1,7 @@
 # Optional Python script
 
 > [!IMPORTANT]
-> **Untested on real headphones.** The successful recovery used our original native macOS code. This [Python script](../solo_pro.py) is a convenience port for people who prefer to skip compilation. It has only been exercised offline with simulated replies. USB detection, timing and repair on Windows, Linux and macOS are unverified.
+> **Python repair unverified on real headphones.** The successful recovery used our original native macOS code. This [Python script](../solo_pro.py) is a convenience port for people who prefer to skip compilation. Our tests use simulated replies. A [Windows user reported an early stop at the hinge check](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1).
 
 If you have a Mac, start with the [native macOS instructions](../README.md#native-macos-utility). If your headphones already work, leave them alone.
 
@@ -53,6 +53,20 @@ Install the same `hidapi` package on all three platforms. The script imports `hi
 - On Linux you may need permission to access the headset's `hidraw` interface. The tool makes no permission changes. Avoid broad permissions on all USB devices. See [HIDAPI's example rules](https://github.com/libusb/hidapi/blob/master/udev/69-hid.rules). The example device IDs belong to other products.
 - On macOS the Python backend requests exclusive access. If the device will not open, close other USB utilities and try the [native read-only check](../README.md#start-with-a-read-only-check).
 
+## Investigating a failed check
+
+If you see “Both cups must stay open” on an older version, download the current `solo_pro.py`. That message could mean either a closed reading or a timeout. The current version reports them separately.
+
+In the window, use **Diagnose USB**, wait for it to finish, then choose **Save log…** and select a folder. This exports the last run only. The timing test cannot enable **Review repair…**. Run **Check headphones** for a separate assessment.
+
+In the terminal, replace `--check` with `--diagnose` in your original command. For example, with the Windows PowerShell setup above, run
+
+```powershell
+.\.venv\Scripts\python.exe solo_pro.py --diagnose
+```
+
+The test takes up to about 90 seconds and automatically saves a text log. To record a regular check, use `--check --log`. You can also add `--log` when running a repair for the first time. **Never repeat a repair to produce a log.** [Review and share the log](../README.md#usb-diagnostics-and-github-issues)
+
 ## Results and risks
 
 The read-only check may take about 80 seconds. It requires the expected USB interface, report sizes, firmware, startup pattern and update status. Two timed readings must agree on both the active slot (`00` or `01`) and the pending byte (`02`–`FE`). A changing value, a pending target of `00` or `01`, no pending selection (`FF`) or an inconclusive result means **stop**.
@@ -75,4 +89,4 @@ The port can send one cleanup per attempt. Leave the cable in place until the re
 
 The [offline tests](../tests/test_python.py) compare the report bytes with the original Mac procedure. They cover all 256 pending values on both slots, changes between readings, confirmation, terminal exit codes, backend selection, duplicate device listings, stray replies, expired update status, timing and failed verification. They need no HID library or connected device. The window test uses simulated headphones and skips automatically if Tk or a display is unavailable.
 
-We ran offline tests on macOS and in a Linux x86-64 container. We simulated the coarse Windows clock and have not tested on Windows. **The Python port remains untested on physical headphones.**
+We exercised the window and log export on macOS with simulated USB replies. We also ran the terminal tests in a Linux x86-64 container. We simulated the coarse Windows clock. **We have not verified the Python repair on Windows or on physical headphones.**
