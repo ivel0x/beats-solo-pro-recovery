@@ -55,9 +55,9 @@ Install the same `hidapi` package on all three platforms. The script imports `hi
 
 ## Investigating a failed check
 
-If you see “Both cups must stay open” on an older version, download the current `solo_pro.py`. That message could mean either a closed reading or a timeout. The current version reports them separately.
+If you see “Both cups must stay open” or “Skipped all audio requests”, download the current `solo_pro.py`. Look for **USB report v2** in the saved file. Keep both cups physically open throughout the test. The tool records each chip's hinge reading and still tries the audio version query if the controller reports closed or times out. It reads update status after seeing audio build 4A394.
 
-In the window, use **Diagnose USB**, wait for it to finish, then choose **Save log…** and select a folder. This exports the last run only. The timing test cannot enable **Review repair…**. Run **Check headphones** for a separate assessment.
+In the window, use **Diagnose USB**, wait for it to finish, then choose **Save log…** and select a folder. This exports the last run only. The log is useful even if the result says repair remains blocked. The timing test cannot enable **Review repair…**. Run **Check headphones** for a separate assessment.
 
 In the terminal, replace `--check` with `--diagnose` in your original command. For example, with the Windows PowerShell setup above, run
 

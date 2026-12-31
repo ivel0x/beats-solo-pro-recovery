@@ -38,8 +38,8 @@ The launcher compiles the source locally. It needs no administrator privileges, 
 | `Matched the 01 AE case twice during startup.` | This matches the one confirmed case. Consider repair only if the headphones also fail to pair and make repeating taps. |
 | `Potential match` | The same active slot and unexpected pending value appeared twice, for example `00 92`. We have no confirmed recovery for that combination. Review the extra risks below. |
 | `No firmware selection pending.` | Leave the update state alone. A different issue may still prevent pairing. |
-| `Controller reports closed (00)` | The controller answered. Fully unfold both cups. If they're already open, run `--diagnose`. |
-| `Controller hinge timed out` | The tool did not receive a valid hinge reply in time. The hinge state is unknown. Run `--diagnose` to check for delayed replies. |
+| `Controller reports closed (00)` | Keep both cups unfolded. Let the read-only check finish collecting audio data, then use `--diagnose` for a longer log. Repair stays blocked. |
+| `Controller hinge timed out` | The hinge state is unknown. The check retries this read and can still collect audio data. Use `--diagnose` to look for delayed replies. |
 | Changing selections, an unsupported build or a different update status | Stop. The readings do not meet the checks for this procedure. |
 | Inconclusive or no supported USB interface | Check the model, use a data cable, connect directly to the Mac and unfold both cups. You can repeat the read-only check. |
 
@@ -89,13 +89,15 @@ Keep both cups unfolded and still. Close other USB tools. Allow about 90 seconds
 | Linux or macOS with the documented Python environment | `.venv/bin/python solo_pro.py --diagnose` |
 | Python via uv on any platform | `uv run --no-build --python 3.12 --script solo_pro.py --diagnose` |
 
-The test records how often the controller reports open, closed or no reply. It waits up to five seconds per read and flags controller hinge replies beyond the normal 1.85-second limit. When the controller reports open and the audio chip returns `00`, the test compares version reads at several delays. This test cannot authorize a repair or change its timing. [How to interpret the readings](docs/technical-notes.md#reading-a-usb-log)
+**USB report v2** records the controller and audio chip's hinge readings separately, including timeouts. Even when the controller reports closed, the test asks the audio chip for its version and current/pending selections. After confirming build 4A394, it also reads the update status in a separate round. A silent chip may leave some fields unavailable.
+
+The test waits up to five seconds per read and flags controller replies beyond the normal 1.85-second limit. If the controller never reports open, the test still saves the readings and reports that repair is blocked. A closed reading from both chips can be normal when the cups are folded. **Diagnostic results cannot authorize a repair.** [How to interpret the readings](docs/technical-notes.md#reading-a-usb-log)
 
 **To share a log**
 
 1. In a terminal, `--diagnose` saves a new `solo-pro-*.txt` in the folder you ran it from. To capture a normal check, run `--check --log`. Logging is also available during an independently chosen repair. **Never repeat a repair to get a log.**
 2. In the window, use **Save log…** after a run and choose a folder. Save before starting another run or closing the window.
-3. Review the text file, then drag it into a [GitHub issue](https://github.com/ivel0x/beats-solo-pro-recovery/issues). Include the model, symptoms, OS and whether the cups stayed open. If you already tried a repair, mention what happened to Bluetooth and audio after folding.
+3. Review the text file, then drag it into a [GitHub issue](https://github.com/ivel0x/beats-solo-pro-recovery/issues). Include the model, symptoms and OS. Tell us whether the cups were physically unfolded or folded for each file, especially if the reported position differs. If you already tried a repair, mention what happened to Bluetooth and audio after folding.
 
 The tool never uploads anything. Logs include the tool mode, platform, relative timings, selected USB readings and result. They omit raw packets, serial numbers, Bluetooth addresses, device names, local file paths and anything typed at a confirmation prompt.
 

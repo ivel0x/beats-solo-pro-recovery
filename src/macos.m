@@ -208,7 +208,7 @@ static void saveReport(const char *data, size_t length) {
 static int usage(int code) {
     puts("Usage: ./solo-pro [--check | --diagnose | --repair] [--log]\n"
          "  --check     Read-only check (default)\n"
-         "  --diagnose  Read-only USB timing test and local GitHub issue log\n"
+         "  --diagnose  Read-only USB diagnostics and local GitHub issue log\n"
          "  --repair    Confirm the selection, then try one update cleanup\n"
          "              All matches except 01 AE require an extra experimental opt-in.\n"
          "  --log       Save a new solo-pro-*.txt log in the current folder\n"
@@ -241,7 +241,7 @@ int main(int argc, char **argv) {
                 return UNAVAILABLE;
             }
             NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
-            fprintf(link.report, "Solo Pro A1881 | USB report v1\n"
+            fprintf(link.report, "Solo Pro A1881 | USB report v2\n"
                     "mode=%s platform=macOS %ld.%ld native IOKit\n"
                     "Times are relative to session start. Durations are host round trips.\n",
                     mode == DIAGNOSE ? "diagnose" : mode == REPAIR ? "repair" : "check",

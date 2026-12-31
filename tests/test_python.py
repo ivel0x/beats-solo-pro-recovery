@@ -40,7 +40,7 @@ class SimulatedHeadset:
         self.writes = []
         self.reads = []
         self.sequences = set()
-        self.opens = 0
+        self.opens = self.audio_hinges = 0
         self.offsets = []
         self.versions = self.statuses = self.proofs = 0
         self.cue = None
@@ -101,17 +101,25 @@ class SimulatedHeadset:
                 return 64
             if fault == "late hinge":
                 delay = 2.15
-            data = bytes([int(fault != "folded")])
+            closed = (fault in ("folded", "folded responsive", "folded silent", "no audio") or
+                      (fault == "closed once" and self.opens == 1) or
+                      (fault == "closed after approval" and self.confirmed) or
+                      (fault == "closed before cleanup" and self.statuses == 2) or
+                      (fault == "closed during verification" and self.writes))
+            data = b"\x00" if closed else b"\x01"
         elif command == 0x1432:
-            if fault == "silent":
+            self.audio_hinges += 1
+            if fault in ("silent", "folded silent", "no audio"):
                 return 64
-            if self.writes or fault in ("healthy", "responsive"):
+            if self.writes or fault in ("healthy", "responsive", "folded responsive"):
                 data = b"\x01" if fault != "closed after" else b"\x00"
             else:
                 delay = .413
                 self.cue = self.time + delay
                 data = b"\x00"
         elif command == 0x1128:
+            if fault == "no audio":
+                return 64
             data = bytes.fromhex("28 00 c0 96 33 b3 95 37 04 00 b5 00") + bytes(12)
             if fault == "firmware" or (fault == "firmware changed" and self.confirmed):
                 data = bytes(24)
@@ -412,15 +420,18 @@ class Sessions(unittest.TestCase):
 class Diagnostics(unittest.TestCase):
     def test_hinge_retries_are_for_check_timeouts_only(self):
         for fault, repair, count, message in [
-                ("folded", False, 1, "reports closed"),
-                ("timeout", False, 3, "timed out"),
-                ("late hinge", False, 3, "timed out"),
+                ("folded", False, 5, "Repair remains blocked"),
+                ("timeout", False, 7, "Repair remains blocked"),
+                ("late hinge", False, 7, "Repair remains blocked"),
+                ("folded", True, 1, "reports closed"),
                 ("first missing", True, 1, "timed out")]:
             with self.subTest(fault=fault, repair=repair):
                 unit = SimulatedHeadset(fault)
                 with self.assertRaisesRegex(app.Stop, message):
                     unit.session.run(unit.confirm if repair else None)
                 self.assertEqual(unit.opens, count)
+                self.assertEqual(unit.audio_hinges, 0 if repair else 4)
+                self.assertEqual(unit.statuses, 0 if repair else 2)
                 self.assertFalse(unit.writes)
                 self.assertFalse(unit.confirmed)
         unit = SimulatedHeadset("first missing")
@@ -432,19 +443,23 @@ class Diagnostics(unittest.TestCase):
         unit = SimulatedHeadset("selective")
         unit.session.report = app.Report("diagnose")
         self.assertEqual(unit.session.diagnose(), 0)
-        self.assertEqual(unit.offsets, [50, 25, 100]*4)
-        self.assertEqual(unit.statuses, 0)
+        self.assertEqual(unit.offsets, [50, 25, 100]*3)
+        self.assertEqual(unit.statuses, 3)
         self.assertFalse(unit.writes)
         self.assertIsNone(unit.session.selection)
-        for line in ["50 ms target   4/4", "25 ms target   4/4", "100 ms target   0/4"]:
+        for line in ["50 ms target   3/3", "25 ms target   3/3", "100 ms target   0/3"]:
             self.assertIn(line, "\n".join(unit.events))
         self.assertIn("target_ms=100 after_zero_ms=100.00", "\n".join(unit.session.report.lines))
 
     def test_diagnostics_never_offer_repair(self):
         for fault, code, result in [
-                ("timeout", 3, "12 timeouts"), ("folded", 3, "12 closed"),
+                ("timeout", 3, "Controller hinge timeout"), ("folded", 3, "12 closed"),
                 ("late hinge", 0, "12 replies beyond 1.85 s"),
-                ("silent", 0, "Audio hinge timeout"), ("healthy", 0, "No audio 00"),
+                ("silent", 0, "Audio hinge timeout"), ("healthy", 0, "No timed version"),
+                ("no audio", 3, "No update status sample"),
+                ("different status", 0, "21=FE (expected FF)"),
+                ("early change", 0, "changed between readings"),
+                ("status timeout", 0, "Update status replies 0/3"),
                 ("firmware", 3, "differs"), ("controller", 3, "Could not verify")]:
             unit = SimulatedHeadset(fault)
             session_type = app.Session
@@ -458,10 +473,56 @@ class Diagnostics(unittest.TestCase):
                 self.assertFalse(unit.writes)
                 self.assertLess(unit.time, 91)
                 matched.assert_not_called()
-                if fault != "late hinge" and fault != "firmware":
+                if fault in ("controller", "healthy", "silent", "no audio"):
                     self.assertFalse(unit.offsets)
+                if fault in ("controller", "firmware", "no audio"):
+                    self.assertEqual(unit.statuses, 0)
+                else:
+                    self.assertGreater(unit.statuses, 0)
         with self.assertRaises(ValueError):
             app.run(print, Mock(), diagnose=True)
+
+    def test_closed_hinge_reports_observations_only(self):
+        for fault, full in product(("folded", "folded responsive", "folded silent", "closed once"),
+                                   (True, False)):
+            with self.subTest(fault=fault, full=full):
+                unit = SimulatedHeadset(fault)
+                session_type = app.Session
+                report = app.Report("diagnose" if full else "check")
+                match = Mock()
+                with patch.object(app, "usb_device", return_value=nullcontext((unit, unit.check_same))), \
+                     patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)):
+                    code = app.run(unit.events.append, diagnose=full, report=report, on_match=match)
+                self.assertEqual(code, 0 if full and fault == "closed once" else 3)
+                match.assert_not_called()
+                self.assertFalse(unit.writes)
+                log = "\n".join(report.lines)
+                self.assertIn("controller_hinge ok elapsed_ms=5.00 value=00", log)
+                self.assertIn("audio_hinge", log)
+                self.assertIn("current=01 pending=AE", log)
+                self.assertIn("update_status ok", log)
+                self.assertIn("21=FF", log)
+                self.assertNotIn("Matched the 01 AE", log)
+                self.assertNotIn("Potential match", log)
+                self.assertNotIn("cleanup", log)
+                if fault in ("folded responsive", "folded silent"):
+                    self.assertIn("Direct version read", log)
+                    self.assertIn("Direct status read", log)
+                    self.assertNotIn("after_zero_ms=", log)
+
+    def test_repair_stops_if_controller_closes(self):
+        for fault in ("closed after approval", "closed before cleanup"):
+            unit = SimulatedHeadset(fault)
+            with self.assertRaisesRegex(app.Stop, "reports closed"):
+                unit.session.run(unit.confirm)
+            self.assertTrue(unit.confirmed)
+            self.assertEqual(unit.audio_hinges, unit.opens - 1)
+            self.assertFalse(unit.writes)
+        unit = SimulatedHeadset("closed during verification")
+        with self.assertRaisesRegex(app.Stop, "reports closed"):
+            unit.session.run(unit.confirm)
+        self.assertEqual(unit.writes, [app.CLEAR_REPORT])
+        self.assertFalse(unit.proofs)
 
     def test_log_output_and_privacy(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -491,7 +552,7 @@ class Diagnostics(unittest.TestCase):
                  patch.object(app, "usb_device", side_effect=OSError("private-device-path")), \
                  patch.object(app.Report, "save", side_effect=PermissionError()):
                 self.assertEqual(app.main(args), 1)
-                self.assertEqual(captured.getvalue().count("USB report v1"), count)
+                self.assertEqual(captured.getvalue().count("USB report v2"), count)
                 self.assertNotIn("private-device-path", captured.getvalue())
 
 
@@ -562,7 +623,7 @@ class Window(unittest.TestCase):
         self.addCleanup(root.destroy)
 
         # Exercise the real worker, checks, queue and consent logic with fake USB.
-        units = iter([SimulatedHeadset(), SimulatedHeadset("late hinge"),
+        units = iter([SimulatedHeadset(), SimulatedHeadset("folded"), SimulatedHeadset("folded"),
                       SimulatedHeadset(), SimulatedHeadset("cancel"),
                       SimulatedHeadset(pending=0xB7), SimulatedHeadset(pending=0xFE),
                       SimulatedHeadset(current=0, pending=0x92), SimulatedHeadset(pending=0x92),
@@ -611,9 +672,16 @@ class Window(unittest.TestCase):
             report, = Path(folder).glob("solo-pro-*.txt")
             contents = report.read_text(encoding="utf-8")
             self.assertIn("mode=diagnose", contents)
-            self.assertIn("2150.00", contents)
+            self.assertIn("12 closed", contents)
+            self.assertIn("current=01 pending=AE", contents)
+            self.assertIn("Update status replies 3/3", contents)
             self.assertNotIn("Matched the 01 AE", contents)
             self.assertNotIn(folder, contents)
+            check.invoke()
+            finish()
+            self.assertTrue(repair.instate(["disabled"]))
+            self.assertEqual(active.statuses, 2)
+            self.assertFalse(active.writes)
             # The original case goes straight to the value-specific prompt.
             check.invoke()
             finish()

@@ -61,6 +61,10 @@ class Stop(Exception):
     """A device, protocol, or timing prerequisite was not satisfied."""
 
 
+class HingeUnconfirmed(Stop):
+    """The controller returned closed or exhausted the read timeout budget."""
+
+
 class Report:
     """Collect tool messages and selected fields in memory, never stdin or raw HID data."""
 
@@ -70,7 +74,7 @@ class Report:
             system += f" build {sys.getwindowsversion().build}"
         python = ".".join(map(str, sys.version_info[:3]))
         backend = "hidraw" if sys.platform.startswith("linux") else "hid"
-        self.lines = ["Solo Pro A1881 | USB report v1",
+        self.lines = ["Solo Pro A1881 | USB report v2",
                       f"mode={mode} platform={system} Python={python} backend={backend} expected_hidapi=0.16.0",
                       "Times are relative to session start. Durations are host round trips."]
 
@@ -343,10 +347,10 @@ class Session:
             if data == b"\x01":
                 return
             if data == b"\x00":
-                raise Stop("Controller reports closed (00). Fully unfold both cups. "
-                           "If already open, run --diagnose.")
+                raise HingeUnconfirmed(
+                    "Controller reports closed (00). Fully unfold both cups. If already open, run --diagnose.")
             if not self.retries:
-                raise Stop("Controller hinge timed out after 1.85 s. Hinge state unknown. Run --diagnose.")
+                raise HingeUnconfirmed("Controller hinge timed out after 1.85 s. Hinge state unknown. Run --diagnose.")
             self.retries -= 1
             self.log("Controller hinge timed out after 1.85 s. Retrying the read.")
             self.clock.sleep(.25)
@@ -361,78 +365,143 @@ class Session:
         self.log(f"Audio 4A394   ·   current 0x{current:02X}   ·   pending 0x{pending:02X}")
         return (current, pending), at
 
+    def report_status(self, data):
+        """Show the same limited set of fields in diagnostics and in the repair checks."""
+        fields = []
+        matches = True
+        for i, expected in STATUS_FIELDS.items():
+            fields.append(f"{i}={data[i]:02X}")
+            if data[i] != expected:
+                fields.append(f"(expected {expected:02X})")
+                matches = False
+        self.log("Update status (offset=value) " + " ".join(fields))
+        return matches
+
     def diagnose(self):
         """Independent, read-only measurements. Never qualify a device for repair here."""
-        self.log("Read-only USB timing test. Keep both cups unfolded for up to about 90 seconds.")
+        self.log("Read-only USB test. Keep both cups unfolded for up to about 90 seconds.")
         self.log("Waiting up to 5 s per read. The normal read limit is 1.85 s.")
         self.clock.sleep(.38)
         self.controller(DIAGNOSTIC_LIMIT)
-        end = self.now() + 75
-        opened = closed = missing = late = zeros = audio_missing = 0
+        self.measure_audio(self.now() + 75, full=True)
+        return 0
+
+    def measure_audio(self, end, *, full):
+        # This path has no confirmation callback and never sets self.selection.
+        timeout = DIAGNOSTIC_LIMIT if full else READ_LIMIT
+        targets = PROBE_MS if full else (50,)
+        opened = closed = missing = late = 0
+        zeros = ones = audio_missing = 0
+        versions = version_reads = since_status = 0
+        status_reads = status_replies = status_matches = 0
+        first = None
+        changed = False
         latencies = []
-        hits = {ms: 0 for ms in PROBE_MS}
+        hits = {ms: 0 for ms in targets}
         attempts = hits.copy()
-        for i in range(12):
+        timed = 0
+        self.log("Recording both hinge readings even if the controller reports closed. "
+                 "Diagnostic data only. Repair is disabled.")
+        for i in range(12 if full else 4):
             self.clock.sleep(DELAYS[i % len(DELAYS)])
             if self.now() >= end:
                 break
             self.check_same()
-            data, at = self.read("open", timeout=DIAGNOSTIC_LIMIT)
+            data, at = self.read("open", timeout=timeout)
             if data is None:
                 missing += 1
-                self.log(f"{i+1:02}. Controller hinge timeout (5 s). State unknown.")
-                continue
-            elapsed = at - self.sent
-            latencies.append(elapsed * 1000)
-            late += int(elapsed > READ_LIMIT)
-            state = "open (01)" if data[0] else "closed (00)"
-            self.log(f"{i+1:02}. Controller reports {state} in {elapsed*1000:.1f} ms" +
-                     (" (late)." if elapsed > READ_LIMIT else "."))
-            if not data[0]:
-                closed += 1
-                continue
-            opened += 1
+                self.log(f"{i+1:02}. Controller hinge timeout ({timeout:g} s). State unknown.")
+            else:
+                elapsed = at - self.sent
+                latencies.append(elapsed * 1000)
+                late += int(elapsed > READ_LIMIT)
+                opened += data[0]
+                closed += 1 - data[0]
+                state = "open (01)" if data[0] else "closed (00)"
+                self.log(f"{i+1:02}. Controller reports {state} in {elapsed*1000:.1f} ms" +
+                         (" (late)." if elapsed > READ_LIMIT else "."))
+
+            # Use a separate round for status, and only after confirming 4A394.
+            status = versions > 0 and (not status_reads or since_status >= len(targets))
             self.clock.sleep(.38)
             self.check_same()
-            hinge, cue = self.read("hinge", timeout=DIAGNOSTIC_LIMIT)
-            if hinge != b"\x00":
+            hinge, cue = self.read("hinge", timeout=timeout)
+            zero = hinge == b"\x00"
+            target = None
+            if zero:
+                zeros += 1
+                target = 50 if status else targets[timed % len(targets)]
+                if not status:
+                    timed += 1
+                    attempts[target] += 1
+                self.wait_until(cue + target / 1000)
+            else:
+                ones += int(hinge == b"\x01")
                 audio_missing += int(hinge is None)
-                self.log("    Audio hinge timeout." if hinge is None else "    Audio hinge 01.")
+                cue = None  # A timeout or 01 cannot be used for timing.
+                self.check_same()
+
+            kind = "status" if status else "version"
+            data, _ = self.read(kind, timeout=timeout, cue=cue, target=target)
+            if zero:
+                prefix = (f"Audio hinge 00. {kind.capitalize()} read {(self.sent-cue)*1000:.1f} ms "
+                          f"later (target {target} ms)")
+            else:
+                state = "timeout" if hinge is None else "01"
+                prefix = f"Audio hinge {state}. Direct {kind} read"
+            if status:
+                status_reads += 1
+                since_status = 0
+                self.log(f"    {prefix} " + ("timed out." if data is None else "received a reply."))
+                if data is not None:
+                    status_replies += 1
+                    status_matches += int(self.report_status(data))
                 continue
-            # One version read per fresh audio zero. Interleave targets across startup cycles.
-            target = PROBE_MS[zeros % len(PROBE_MS)]
-            zeros += 1
-            self.wait_until(cue + target / 1000)
-            data, _ = self.read("version", timeout=DIAGNOSTIC_LIMIT, cue=cue, target=target)
-            attempts[target] += 1
-            result = "timeout"
-            if data is not None:
-                if data[:12] != AUDIO_BUILD:
-                    raise Stop("Audio firmware differs from 4A394.")
+
+            version_reads += 1
+            since_status += 1
+            if data is None:
+                self.log(f"    {prefix} timed out.")
+                continue
+            if data[:12] != AUDIO_BUILD:
+                raise Stop("Audio firmware differs from 4A394.")
+            versions += 1
+            if zero:
                 hits[target] += 1
-                result = f"4A394 {data[24]:02X} {data[25]:02X}"
-            self.log(f"    Audio hinge 00. Version read {(self.sent-cue)*1000:.1f} ms later "
-                     f"(target {target} ms) returned {result}.")
+            pair = (data[24], data[25])
+            if first is None:
+                first = pair
+            elif pair != first:
+                changed = True
+            self.log(f"    {prefix} returned 4A394 {selection_text(pair)}.")
 
         self.log(f"Controller hinge checks recorded {opened} open, {closed} closed, "
                  f"{missing} timeouts and {late} replies beyond 1.85 s.")
         if latencies:
             self.log(f"Controller replies took {min(latencies):.1f} to {max(latencies):.1f} ms.")
-        if not opened:
-            raise Stop("No confirmed open reading. Skipped all audio requests.")
-        self.log(f"Audio hinge checks recorded {zeros} zeros, {opened-zeros-audio_missing} ones "
-                 f"and {audio_missing} timeouts.")
-        if zeros:
+        self.log(f"Audio hinge checks recorded {zeros} zeros, {ones} ones and {audio_missing} timeouts.")
+        self.log(f"Audio 4A394 replies {versions}/{version_reads}.")
+        if changed:
+            self.log("The observed current or pending selection changed between readings.")
+        elif first is not None:
+            self.log(f"Observed current/pending {selection_text(first)} on {versions} replies.")
+        if status_reads:
+            self.log(f"Update status replies {status_replies}/{status_reads}. "
+                     f"{status_matches} matched the 11 reference fields.")
+        else:
+            self.log("No update status sample. This requires a 4A394 reply and a separate round.")
+        if timed:
             self.log("Version replies per attempt after audio 00")
-            for ms in PROBE_MS:
+            for ms in targets:
                 counts = f"{hits[ms]}/{attempts[ms]}" if attempts[ms] else "no samples"
                 self.log(f"    {ms} ms target   {counts}")
         else:
-            self.log("No audio 00 readings. No version timing comparison was possible.")
-        self.log("Timing samples only. Run a separate --check for a diagnosis.")
-        return 0
+            self.log("No timed version samples after audio 00.")
+        if not opened:
+            raise Stop("No confirmed open reading. Repair remains blocked.")
+        self.log("Diagnostic observations only. No repair eligibility established.")
 
-    def inspect(self, final=False):
+    def inspect(self, final=False, *, check_only=False):
         """Return None if clear, True on initial match, or a fresh cue time."""
         self.controller()
         matches = fast = 0
@@ -445,7 +514,14 @@ class Session:
             if i and i % 5 == 0:
                 self.log("Still waiting for the audio chip...")
             self.clock.sleep(DELAYS[i % len(DELAYS)])
-            self.require_open()
+            try:
+                self.require_open()
+            except HingeUnconfirmed as exc:
+                if not check_only or final:
+                    raise
+                self.log(str(exc))
+                self.measure_audio(expires, full=False)
+                raise Stop("Hinge state was unconfirmed during the check. Repair remains blocked.") from None
             self.clock.sleep(.38)
             start = self.now()
             hinge, at = self.read("hinge")
@@ -465,15 +541,7 @@ class Session:
                 data, status_at = self.read("status", cue=at, target=50)
                 if not data:
                     raise Stop("Update status is unavailable.")
-                fields = []
-                differs = False
-                for i, expected in STATUS_FIELDS.items():
-                    fields.append(f"{i}={data[i]:02X}")
-                    if data[i] != expected:
-                        fields.append(f"(expected {expected:02X})")
-                        differs = True
-                self.log("Update status (offset=value) " + " ".join(fields))
-                if differs:
+                if not self.report_status(data):
                     raise Stop("Update status differs. Leave the update state alone.")
                 self.log("Update status matches the original observation.")
                 if not final:
@@ -526,7 +594,7 @@ class Session:
         self.retries = 2 if confirm is None else 0
         self.log("Checking for the startup fault. Keep both cups open.")
         self.clock.sleep(.38)
-        if self.inspect() is None:
+        if self.inspect(check_only=confirm is None) is None:
             return 0
         exact = self.selection == OBSERVED_SELECTION
         if exact:
@@ -669,7 +737,7 @@ def gui():
     label(1, NOTICE, 13, True, "#ffedc5", "#704000").configure(padx=12, pady=10)
     heading = label(2, "Ready to check", 22, True)
     label(3, "Keep both cups open. Start with Check headphones. If a check fails, "
-             "Diagnose USB measures timing without changing settings.", 13)
+             "Diagnose USB records hinge and firmware readings without changing settings.", 13)
     log = tk.Text(root, wrap="word", font=("Helvetica", 13), bg="#ffffff", fg="#193d4b",
                   padx=14, pady=12, height=9, width=58, state="disabled", relief="flat")
     log.grid(row=4, column=0, sticky="nsew", padx=24, pady=8)
@@ -731,7 +799,7 @@ def gui():
         for button in (check, diagnose, save, repair):
             button.configure(state="disabled")
         heading.configure(text={"repair": "Checking before repair", "check": "Checking headphones",
-                                "diagnose": "Measuring USB timing"}[mode])
+                                "diagnose": "Collecting USB readings"}[mode])
         progress.start(12)
         threading.Thread(target=worker, args=(mode,)).start()
 
@@ -769,9 +837,10 @@ def gui():
                 mode, value, last_report = value
                 busy = False
                 progress.stop()
-                done = "Timing test complete" if mode == "diagnose" else "Checks complete"
+                done = "Diagnostics complete" if mode == "diagnose" else "Checks complete"
+                stopped = "Inconclusive readings" if mode == "diagnose" else "Check stopped"
                 heading.configure(text={0: done, 1: "Device unavailable",
-                                        MATCH: "Exact match · 01 AE", 3: "Check stopped",
+                                        MATCH: "Exact match · 01 AE", 3: stopped,
                                         4: "Outcome uncertain", 5: "Canceled",
                                         POSSIBLE: "Potential match · experimental"}[value])
                 check.configure(state="normal")
@@ -812,7 +881,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="read-only check (default)")
     mode.add_argument("--diagnose", action="store_true",
-                      help="read-only timing test and local GitHub issue log")
+                      help="read-only USB diagnostics and local GitHub issue log")
     mode.add_argument("--gui", action="store_true", help="open the optional Tkinter window")
     mode.add_argument("--repair", action="store_true",
                       help="confirm the selection and attempt one cleanup. "

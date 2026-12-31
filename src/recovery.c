@@ -78,27 +78,29 @@ static bool controllerMatches(Session *s) {
            memcmp(r.data, controllerBuild, sizeof controllerBuild) == 0;
 }
 
-static bool openHinge(Session *s) {
+typedef enum { HINGE_OPEN, HINGE_UNCONFIRMED, HINGE_ERROR } HingeState;
+
+static HingeState controllerHinge(Session *s) {
     for (;;) {
         Reply r;
         if (!connected(s)) {
             say(s->link, "USB device changed or disconnected.\n");
-            return false;
+            return HINGE_ERROR;
         }
         Result result = query(s, CONTROLLER_HINGE, &r);
         if (result == OK) {
-            if (r.data[0] == 1) return true;
+            if (r.data[0] == 1) return HINGE_OPEN;
             say(s->link, "Controller reports closed (00). Fully unfold both cups. "
                          "If already open, run --diagnose.\n");
-            return false;
+            return HINGE_UNCONFIRMED;
         }
         if (result != TIMEOUT) {
             say(s->link, "Controller hinge request failed. Check the USB connection.\n");
-            return false;
+            return HINGE_ERROR;
         }
         if (!s->retries) {
             say(s->link, "Controller hinge timed out after 1.85 s. Hinge state unknown. Run --diagnose.\n");
-            return false;
+            return HINGE_UNCONFIRMED;
         }
         s->retries--;
         say(s->link, "Controller hinge timed out after 1.85 s. Retrying the read.\n");
@@ -156,111 +158,170 @@ bool confirmSelection(FILE *in, FILE *out, Selection value) {
     return fgets(line, sizeof line, in) && !strcmp(line, expected);
 }
 
-// Independent measurements. Only the read-only query helpers are reachable here.
+// Measurements never set s->selection or qualify a device for repair. One
+// version or status read per round, even when either hinge cannot be read.
+static Outcome measureAudio(Session *s, double end, bool full) {
+    Link *link = s->link;
+    const unsigned targets[] = {50, 25, 100};
+    const unsigned targetCount = full ? 3 : 1;
+    unsigned hits[3] = {0}, attempts[3] = {0};
+    unsigned opened = 0, closed = 0, missing = 0, late = 0;
+    unsigned zeros = 0, ones = 0, audioMissing = 0, timed = 0;
+    unsigned versions = 0, versionReads = 0, sinceStatus = 0;
+    unsigned statusReads = 0, statusReplies = 0, statusMatches = 0;
+    Selection first = {0};
+    bool changed = false;
+    double min = s->readLimit, max = 0;
+    say(link, "Recording both hinge readings even if the controller reports closed. "
+              "Diagnostic data only. Repair is disabled.\n");
+    for (unsigned i = 0; i < (full ? 12u : 4u); i++) {
+        waitUntil(s, now(s) + delays[i % 6]);
+        if (now(s) >= end) break;
+        Reply r;
+        if (!connected(s)) {
+            say(link, "USB device changed or disconnected.\n");
+            return STOP;
+        }
+        Result result = query(s, CONTROLLER_HINGE, &r);
+        if (result == TIMEOUT) {
+            missing++;
+            say(link, "%02u. Controller hinge timeout (%g s). State unknown.\n", i+1, s->readLimit);
+        } else if (result == OK) {
+            double elapsed = r.at - r.sent;
+            if (elapsed < min) min = elapsed;
+            if (elapsed > max) max = elapsed;
+            if (elapsed > normalLimit) late++;
+            if (r.data[0]) opened++; else closed++;
+            say(link, "%02u. Controller reports %s in %.1f ms%s.\n", i+1,
+                r.data[0] ? "open (01)" : "closed (00)", elapsed*1000,
+                elapsed > normalLimit ? " (late)" : "");
+        } else {
+            say(link, "Controller hinge request failed. Check the USB connection.\n");
+            return STOP;
+        }
+
+        // Confirm the audio build before requesting the read-only DE 00 status.
+        bool status = versions && (!statusReads || sinceStatus >= targetCount);
+        Request req = status ? TRANSFER_STATUS : AUDIO_VERSION;
+        waitUntil(s, now(s) + .38);
+        if (!connected(s)) {
+            say(link, "USB device changed or disconnected.\n");
+            return STOP;
+        }
+        result = query(s, AUDIO_HINGE, &r);
+        if (result != OK && result != TIMEOUT) return STOP;
+        bool zero = result == OK && r.data[0] == 0;
+        unsigned slot = timed % targetCount;
+        if (zero) {
+            zeros++;
+            double cue = r.at;
+            unsigned target = status ? 50 : targets[slot];
+            if (!status) { timed++; attempts[slot]++; }
+            waitUntil(s, cue + target / 1000.0);
+            result = timedQuery(s, req, cue, target, &r);
+            say(link, "    Audio hinge 00. %s read %.1f ms later (target %u ms) ",
+                status ? "Status" : "Version", (r.sent-cue)*1000, target);
+        } else {
+            // A timeout or 01 is never a timing cue. Keep direct reads separate.
+            bool timeout = result == TIMEOUT;
+            if (timeout) audioMissing++; else ones++;
+            if (!connected(s)) {
+                say(link, "USB device changed or disconnected.\n");
+                return STOP;
+            }
+            result = query(s, req, &r);
+            say(link, "    Audio hinge %s. Direct %s read ",
+                timeout ? "timeout" : "01", status ? "status" : "version");
+        }
+        if (result != TIMEOUT && result != OK) {
+            say(link, "failed.\n");
+            return STOP;
+        }
+        if (status) {
+            statusReads++;
+            sinceStatus = 0;
+            if (result == TIMEOUT) {
+                say(link, "timed out.\n");
+            } else {
+                say(link, "received a reply.\n");
+                statusReplies++;
+                if (expectedTransferStatus(link, &r)) statusMatches++;
+            }
+            continue;
+        }
+
+        versionReads++;
+        sinceStatus++;
+        if (result == TIMEOUT) {
+            say(link, "timed out.\n");
+            continue;
+        }
+        if (!audioMatches(&r)) {
+            say(link, "returned an unsupported audio build.\n");
+            return STOP;
+        }
+        Selection pair = {r.data[24], r.data[25]};
+        if (!versions) first = pair;
+        if (first.current != pair.current || first.pending != pair.pending) changed = true;
+        versions++;
+        if (zero) hits[slot]++;
+        say(link, "returned 4A394 %02X %02X.\n", pair.current, pair.pending);
+    }
+    say(link, "Controller hinge checks recorded %u open, %u closed, %u timeouts and %u replies beyond 1.85 s.\n",
+        opened, closed, missing, late);
+    if (opened + closed) say(link, "Controller replies took %.1f to %.1f ms.\n", min*1000, max*1000);
+    say(link, "Audio hinge checks recorded %u zeros, %u ones and %u timeouts.\n",
+        zeros, ones, audioMissing);
+    say(link, "Audio 4A394 replies %u/%u.\n", versions, versionReads);
+    if (changed) say(link, "The observed current or pending selection changed between readings.\n");
+    else if (versions)
+        say(link, "Observed current/pending %02X %02X on %u replies.\n", first.current, first.pending, versions);
+    if (statusReads)
+        say(link, "Update status replies %u/%u. %u matched the 11 reference fields.\n",
+            statusReplies, statusReads, statusMatches);
+    else
+        say(link, "No update status sample. This requires a 4A394 reply and a separate round.\n");
+    if (timed) {
+        say(link, "Version replies per attempt after audio 00\n");
+        for (unsigned i = 0; i < targetCount; i++) {
+            say(link, "    %u ms target   ", targets[i]);
+            if (attempts[i]) say(link, "%u/%u\n", hits[i], attempts[i]);
+            else say(link, "no samples\n");
+        }
+    } else {
+        say(link, "No timed version samples after audio 00.\n");
+    }
+    if (!opened) {
+        say(link, "No confirmed open reading. Repair remains blocked.\n");
+        return STOP;
+    }
+    say(link, "Diagnostic observations only. No repair eligibility established.\n");
+    return SUCCESS;
+}
+
 Outcome runDiagnostics(Link *link) {
     Session s = {.link=link, .next=0x20, .start=link->now(link->context), .readLimit=5.0};
-    say(link, "Read-only USB timing test. Keep both cups unfolded for up to about 90 seconds.\n"
+    say(link, "Read-only USB test. Keep both cups unfolded for up to about 90 seconds.\n"
               "Waiting up to 5 s per read. The normal read limit is 1.85 s.\n");
     if (!controllerMatches(&s)) {
         say(link, "Could not verify controller 1.9.12 on the same device.\n");
         return STOP;
     }
     say(link, "Controller 1.9.12 verified.\n");
-    const unsigned targets[] = {50, 25, 100};
-    unsigned hits[3] = {0}, attempts[3] = {0};
-    unsigned opened = 0, closed = 0, missing = 0, late = 0, zeros = 0, audioMissing = 0;
-    double end = now(&s) + 75, min = s.readLimit, max = 0;
-    for (unsigned i = 0; i < 12; i++) {
-        waitUntil(&s, now(&s) + delays[i % 6]);
-        if (now(&s) >= end) break;
-        Reply r;
-        if (!connected(&s)) {
-            say(link, "USB device changed or disconnected.\n");
-            return STOP;
-        }
-        Result result = query(&s, CONTROLLER_HINGE, &r);
-        if (result == TIMEOUT) {
-            missing++;
-            say(link, "%02u. Controller hinge timeout (5 s). State unknown.\n", i+1);
-            continue;
-        }
-        if (result != OK) {
-            say(link, "Controller hinge request failed. Check the USB connection.\n");
-            return STOP;
-        }
-        double elapsed = r.at - r.sent;
-        if (elapsed < min) min = elapsed;
-        if (elapsed > max) max = elapsed;
-        if (elapsed > normalLimit) late++;
-        say(link, "%02u. Controller reports %s in %.1f ms%s.\n", i+1,
-            r.data[0] ? "open (01)" : "closed (00)", elapsed*1000, elapsed > normalLimit ? " (late)" : "");
-        if (!r.data[0]) { closed++; continue; }
-        opened++;
-        waitUntil(&s, now(&s) + .38);
-        if (!connected(&s)) {
-            say(link, "USB device changed or disconnected.\n");
-            return STOP;
-        }
-        result = query(&s, AUDIO_HINGE, &r);
-        if (result == TIMEOUT) {
-            audioMissing++;
-            say(link, "    Audio hinge timeout.\n");
-            continue;
-        }
-        if (result != OK) return STOP;
-        if (r.data[0]) { say(link, "    Audio hinge 01.\n"); continue; }
-
-        // Use one fresh audio zero per target. Never carry the timing into repair.
-        double cue = r.at;
-        unsigned slot = zeros++ % 3, target = targets[slot];
-        waitUntil(&s, cue + target / 1000.0);
-        result = timedQuery(&s, AUDIO_VERSION, cue, target, &r);
-        if (result != TIMEOUT && result != OK) return STOP;
-        attempts[slot]++;
-        say(link, "    Audio hinge 00. Version read %.1f ms later (target %u ms) returned ",
-            (r.sent-cue)*1000, target);
-        if (result == TIMEOUT) {
-            say(link, "timeout.\n");
-        } else if (!audioMatches(&r)) {
-            say(link, "an unsupported audio build.\n");
-            return STOP;
-        } else {
-            hits[slot]++;
-            say(link, "4A394 %02X %02X.\n", r.data[24], r.data[25]);
-        }
-    }
-    say(link, "Controller hinge checks recorded %u open, %u closed, %u timeouts and %u replies beyond 1.85 s.\n",
-        opened, closed, missing, late);
-    if (opened + closed) say(link, "Controller replies took %.1f to %.1f ms.\n", min*1000, max*1000);
-    if (!opened) {
-        say(link, "No confirmed open reading. Skipped all audio requests.\n");
-        return STOP;
-    }
-    say(link, "Audio hinge checks recorded %u zeros, %u ones and %u timeouts.\n",
-        zeros, opened-zeros-audioMissing, audioMissing);
-    if (zeros) {
-        say(link, "Version replies per attempt after audio 00\n");
-        for (unsigned i = 0; i < 3; i++) {
-            say(link, "    %u ms target   ", targets[i]);
-            if (attempts[i]) say(link, "%u/%u\n", hits[i], attempts[i]);
-            else say(link, "no samples\n");
-        }
-    } else {
-        say(link, "No audio 00 readings. No version timing comparison was possible.\n");
-    }
-    say(link, "Timing samples only. Run a separate --check for a diagnosis.\n");
-    return SUCCESS;
+    return measureAudio(&s, now(&s) + 75, true);
 }
 
 // Watch several independent startup windows. A zero is useful only if
 // the USB controller still sees the cups open. A timeout is never a zero.
-static Outcome inspect(Session *s, bool finalCheck, double *cue) {
+typedef enum { CHECK_ONLY, BEFORE_APPROVAL, AFTER_APPROVAL } Inspection;
+static Outcome inspect(Session *s, Inspection phase, double *cue) {
     Link *link = s->link;
     if (!controllerMatches(s)) {
         say(link, "Could not verify controller 1.9.12 on the same device.\n");
         return STOP;
     }
     say(link, "Controller 1.9.12 verified. Keep both cups unfolded.\n");
+    bool finalCheck = phase == AFTER_APPROVAL;
     unsigned matches = 0, stable = 0;
     const unsigned required = finalCheck ? 1 : 2;
     double end = now(s) + 75.0, statusAt = 0;
@@ -272,7 +333,14 @@ static Outcome inspect(Session *s, bool finalCheck, double *cue) {
         }
         if (i && i % 5 == 0) say(link, "Still sampling the audio chip...\n");
         waitUntil(s, now(s) + delays[i % 6]);
-        if (!openHinge(s)) return STOP;
+        HingeState state = controllerHinge(s);
+        if (state != HINGE_OPEN) {
+            if (state == HINGE_UNCONFIRMED && phase == CHECK_ONLY) {
+                if (measureAudio(s, end, false) == SUCCESS)
+                    say(link, "Hinge state was unconfirmed during the check. Repair remains blocked.\n");
+            }
+            return STOP;
+        }
         waitUntil(s, now(s) + .38);
         Reply hinge;
         double start = now(s);
@@ -305,7 +373,8 @@ static Outcome inspect(Session *s, bool finalCheck, double *cue) {
         }
 
         Reply version;
-        result = timedQuery(s, AUDIO_VERSION, hinge.at, zero ? 50 : 0, &version);
+        result = zero ? timedQuery(s, AUDIO_VERSION, hinge.at, 50, &version)
+                      : query(s, AUDIO_VERSION, &version);
         if (result == TIMEOUT && zero) continue;
         if (result != OK || !audioMatches(&version)) {
             say(link, "Could not verify audio build 4A394.\n");
@@ -341,7 +410,7 @@ static bool verify(Session *s) {
     // the first post-cleanup version request.
     for (unsigned i = 0; i < 4; i++) {
         waitUntil(s, now(s) + 1.4);
-        if (!openHinge(s)) return false;
+        if (controllerHinge(s) != HINGE_OPEN) return false;
         Reply hinge, version;
         double start = now(s);
         if (query(s, AUDIO_HINGE, &hinge) != OK || hinge.data[0] != 1 ||
@@ -366,7 +435,7 @@ Outcome runSession(Link *link, bool repair) {
                  .readLimit=normalLimit, .retries=repair ? 0 : 2};
     double cue = 0;
     say(link, "Checking for one specific Solo Pro startup fault. This can take 75 seconds.\n");
-    Outcome result = inspect(&s, false, &cue);
+    Outcome result = inspect(&s, repair ? BEFORE_APPROVAL : CHECK_ONLY, &cue);
     if (result != MATCH) return result;
 
     bool exact = originalCase(s.selection);
@@ -391,7 +460,7 @@ Outcome runSession(Link *link, bool repair) {
     if (!link->confirm(link->context, s.selection)) return CANCELED;
 
     say(link, "Repeating the checks on the same device. Waiting for a fresh startup reply.\n");
-    result = inspect(&s, true, &cue);
+    result = inspect(&s, AFTER_APPROVAL, &cue);
     if (result != MATCH) return result;
     waitUntil(&s, cue + .050);
     if (!connected(&s) || now(&s) - cue < .046 || now(&s) - cue > .081) {

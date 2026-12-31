@@ -90,7 +90,9 @@ typedef enum {
     DIFFERENT_STATUS, STATUS_TIMEOUT, DECLINE, SWAP, CHANGED_MCU, CHANGED_AUDIO,
     CHANGED_STATUS, CHANGED_SELECTION, STALE_STATUS, LATE_WAKE, GONE_BEFORE_WRITE,
     LOST_ACK, IO_ERROR, UNCHANGED, GONE_AFTER_WRITE, SLOW_AFTER, BAD_LAST, CLOSED_AFTER,
-    SLOT_AFTER, SLOT_LAST, HINGE_TIMEOUT, MISS_ONCE, LATE_HINGE, PROBE_OFFSETS
+    SLOT_AFTER, SLOT_LAST, HINGE_TIMEOUT, MISS_ONCE, LATE_HINGE, PROBE_OFFSETS,
+    CLOSED_ONCE, CLOSED_RESPONSIVE, CLOSED_SILENT, NO_AUDIO,
+    CLOSED_APPROVED, CLOSED_AT_CUE, CLOSED_VERIFY
 } Case;
 
 typedef struct {
@@ -129,7 +131,7 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
     Fake *f = ctx;
     Case c = f->scenario;
     assert(timeout == (f->diagnose ? 5.0 : req == CLEAR_PENDING ? 3.0 : 1.85));
-    if (f->diagnose) assert(req != TRANSFER_STATUS && req != CLEAR_PENDING);
+    if (f->diagnose) assert(req != CLEAR_PENDING);
     uint8_t tx[64];
     assert(!f->gone && !f->sequences[seq]);
     f->sequences[seq] = true;
@@ -153,12 +155,14 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
             if (timeout < 2.15) { f->time += timeout; return TIMEOUT; }
             delay = 2.15;
         }
-        data[0] = c != CLOSED;
+        data[0] = !(c == CLOSED || c == CLOSED_RESPONSIVE || c == CLOSED_SILENT || c == NO_AUDIO ||
+                    (c == CLOSED_ONCE && f->opens == 1) || (c == CLOSED_APPROVED && f->confirmed) ||
+                    (c == CLOSED_AT_CUE && f->transfers == 2) || (c == CLOSED_VERIFY && f->writes));
         break;
     case AUDIO_HINGE:
         f->hingeReads++;
-        if (c == SILENT) { f->time += timeout; return TIMEOUT; }
-        if (f->writes || c == HEALTHY || c == FAST_OPEN) {
+        if (c == SILENT || c == CLOSED_SILENT || c == NO_AUDIO) { f->time += timeout; return TIMEOUT; }
+        if (f->writes || c == HEALTHY || c == FAST_OPEN || c == CLOSED_RESPONSIVE) {
             data[0] = c != CLOSED_AFTER;
         } else {
             delay = .412;
@@ -170,6 +174,7 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
         }
         break;
     case AUDIO_VERSION: {
+        if (c == NO_AUDIO) { f->time += timeout; return TIMEOUT; }
         const uint8_t prefix[] = {40,0,192,150,51,179,149,55,4,0,181,0};
         memcpy(data, prefix, sizeof prefix);
         data[24] = f->current;
@@ -191,12 +196,14 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
                 return TIMEOUT;
             }
             f->versions++;
-            if (f->diagnose) {
+            if (c == CLOSED_RESPONSIVE || c == CLOSED_SILENT || c == SILENT || c == HEALTHY) {
+                assert(!cue);
+            } else if (f->diagnose) {
                 const double targets[] = {.050, .025, .100};
                 double target = targets[(f->versions-1) % 3];
                 assert(f->zero == cue && f->time-cue > target-.001 && f->time-cue < target+.001);
                 if (c == PROBE_OFFSETS && target == .100) { f->time += timeout; return TIMEOUT; }
-            } else if (c != FAST_OPEN && c != HEALTHY) {
+            } else if (c != FAST_OPEN) {
                 assert(f->time - f->zero > .049 && f->time - f->zero < .051);
                 delay = .072;
             }
@@ -205,9 +212,13 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
     }
     case TRANSFER_STATUS:
         assert(tx[8] == 0xde && tx[9] == 0 && !f->writes);
-        assert(f->time - f->zero > .049 && f->time - f->zero < .051);
+        assert(f->versions && c != BAD_AUDIO);
+        if (c == CLOSED_RESPONSIVE || c == CLOSED_SILENT || c == SILENT || c == HEALTHY)
+            assert(!cue);
+        else
+            assert(f->time - f->zero > .049 && f->time - f->zero < .051);
         f->transfers++;
-        if (c == STATUS_TIMEOUT) return TIMEOUT;
+        if (c == STATUS_TIMEOUT) { f->time += timeout; return TIMEOUT; }
         data[0]=0xde; data[21]=0xff;
         if (c == DIFFERENT_STATUS || (c == CHANGED_STATUS && f->confirmed))
             data[f->statusOffset] ^= 1;
@@ -249,9 +260,17 @@ static void simulate(Case c, bool repair, Outcome expected, int writes, unsigned
         assert(false);
     }
     if (expected == SUCCESS && writes) assert(f.verification == 3);
-    if (c == HINGE_TIMEOUT || c == LATE_HINGE) assert(f.opens == (repair ? 1 : 3));
+    if (c == HINGE_TIMEOUT || c == LATE_HINGE) assert(f.opens == (repair ? 1 : 7));
     if (c == MISS_ONCE) assert(f.opens == (repair ? 1 : 4));
-    if (c == CLOSED) assert(f.opens == 1);
+    if (c == CLOSED || c == CLOSED_ONCE || c == CLOSED_RESPONSIVE || c == CLOSED_SILENT)
+        assert(f.opens == (repair ? 1 : 5));
+    if (c == CLOSED || c == CLOSED_ONCE || c == CLOSED_RESPONSIVE || c == CLOSED_SILENT ||
+        c == HINGE_TIMEOUT || c == LATE_HINGE) {
+        assert(f.hingeReads == (repair ? 0 : 4));
+        assert(f.transfers == (repair ? 0 : 2));
+    }
+    if (c == CLOSED_APPROVED || c == CLOSED_AT_CUE || c == CLOSED_VERIFY)
+        assert(f.prompts == 1 && f.hingeReads == f.opens - 1);
     if (!repair || c == CHANGED_EARLY || c == SLOT_EARLY || current > 1 ||
         pending < 2 || pending == 0xff) assert(!f.prompts);
     if (c == CHANGED_LATE || c == SLOT_LATE) assert(f.prompts == 1);
@@ -283,20 +302,31 @@ static void diagnostic(Case c, Outcome expected, const char *marker) {
     assert(output && report);
     Link link = {&f, output, fakeNow, fakeWait, fakeConnected, NULL, fakeExchange, report};
     assert(runDiagnostics(&link) == expected);
-    assert(!f.transfers && !f.writes && !f.prompts && f.time < 91);
-    if (c == CLOSED || c == HINGE_TIMEOUT) assert(f.opens == 12 && f.hingeReads == 0);
-    if (c == HEALTHY || c == SILENT) assert(f.versions == 0);
+    assert(!f.writes && !f.prompts && f.time < 91);
+    if (c == BAD_AUDIO || c == BAD_MCU || c == NO_AUDIO) assert(!f.transfers);
+    else assert(f.transfers && f.versions);
+    if (c == CLOSED || c == HINGE_TIMEOUT) assert(f.opens && f.hingeReads == f.opens);
     char text[16384] = {0};
     rewind(report);
     size_t n = fread(text, 1, sizeof text - 1, report);
     assert(n && n < sizeof text - 1);
     assert(strstr(text, marker));
-    assert(!strstr(text, "CLEAR") && !strstr(text, "cleanup"));
+    assert(!strstr(text, "CLEAR") && !strstr(text, "cleanup") && !strstr(text, "Potential match"));
+    if (c == CLOSED || c == CLOSED_RESPONSIVE || c == CLOSED_SILENT) {
+        assert(strstr(text, "controller_hinge ok elapsed_ms=5.00 value=00"));
+        assert(strstr(text, "audio_hinge") && strstr(text, "current=00 pending=92"));
+        assert(strstr(text, "update_status ok") && strstr(text, "21=FF"));
+        assert(strstr(text, "Repair remains blocked."));
+    }
+    if (c == CLOSED_RESPONSIVE || c == CLOSED_SILENT || c == HEALTHY || c == SILENT) {
+        assert(strstr(text, "Direct version read") && strstr(text, "Direct status read"));
+        assert(!strstr(text, "after_zero_ms="));
+    }
     if (c == PROBE_OFFSETS) {
         assert(strstr(text, "target_ms=100 after_zero_ms=100.00"));
         assert(strstr(text, "current=00 pending=92"));
         assert(strstr(text, "controller_hinge ok elapsed_ms=5.00 value=01"));
-        assert(strstr(text, "50 ms target   4/4") && strstr(text, "25 ms target   4/4"));
+        assert(strstr(text, "50 ms target   3/3") && strstr(text, "25 ms target   3/3"));
     }
     fclose(report);
     fclose(output);
@@ -306,15 +336,27 @@ static void diagnostic(Case c, Outcome expected, const char *marker) {
 int main(void) {
     wireTests();
     diagnostic(CLOSED, STOP, "12 closed");
-    diagnostic(HINGE_TIMEOUT, STOP, "12 timeouts");
+    diagnostic(CLOSED_RESPONSIVE, STOP, "Audio hinge 01");
+    diagnostic(CLOSED_SILENT, STOP, "Audio hinge timeout");
+    diagnostic(NO_AUDIO, STOP, "No update status sample");
+    diagnostic(HINGE_TIMEOUT, STOP, "Controller hinge timeout");
     diagnostic(LATE_HINGE, SUCCESS, "12 replies beyond 1.85 s");
-    diagnostic(PROBE_OFFSETS, SUCCESS, "100 ms target   0/4");
+    diagnostic(PROBE_OFFSETS, SUCCESS, "100 ms target   0/3");
     diagnostic(SILENT, SUCCESS, "Audio hinge timeout");
-    diagnostic(HEALTHY, SUCCESS, "No audio 00");
+    diagnostic(HEALTHY, SUCCESS, "No timed version");
+    diagnostic(CHANGED_EARLY, SUCCESS, "changed between readings");
+    diagnostic(STATUS_TIMEOUT, SUCCESS, "Update status replies 0/3");
     diagnostic(BAD_MCU, STOP, "Could not verify");
     diagnostic(BAD_AUDIO, STOP, "unsupported audio build");
     scenario(HINGE_TIMEOUT, false, STOP, 0, 0);
     scenario(HINGE_TIMEOUT, true, STOP, 0, 0);
+    scenario(CLOSED, false, STOP, 0, 0);
+    scenario(CLOSED_ONCE, false, STOP, 0, 0);
+    scenario(CLOSED_RESPONSIVE, false, STOP, 0, 0);
+    scenario(CLOSED_SILENT, false, STOP, 0, 0);
+    scenario(CLOSED_APPROVED, true, STOP, 0, 0);
+    scenario(CLOSED_AT_CUE, true, STOP, 0, 0);
+    scenario(CLOSED_VERIFY, true, UNCERTAIN, 1, 0);
     scenario(LATE_HINGE, false, STOP, 0, 0);
     scenario(MISS_ONCE, false, MATCH, 0, 0);
     scenario(MISS_ONCE, true, STOP, 0, 0);

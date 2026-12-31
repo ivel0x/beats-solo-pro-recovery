@@ -60,12 +60,20 @@ The report uses elapsed time from the start of the session. Each request has a s
 | `audio_hinge` | The audio chip's copy of the hinge state. A zero while the controller reports open can occur during startup. |
 | `audio_version` | A valid 4A394 response includes the active and pending selections. |
 | `target_ms`, `after_zero_ms` | Intended delay and measured host send time after an audio zero. `elapsed_ms` measures the separate request round trip. |
-| `update_status` | The check and repair modes print only the 11 selected fields. The timing test skips this request. |
+| `update_status` | Once 4A394 responds, the tool can read status with `0x1122 DE 00`. It prints only the 11 selected fields and flags differences. This request is read-only. |
 | `cleanup` | Only repair mode can send this request. Acknowledgment still requires read-only verification. |
 
-**Regular check.** The normal read deadline is 1.85 seconds. A read-only check can spend up to two additional controller hinge requests per session on timeouts, each after a 250 ms pause with a fresh sequence number. A closed reading, invalid reply or changed device stops the check immediately. Repair mode has no extra hinge retries.
+**Regular check.** The normal read deadline is 1.85 seconds. A read-only check retries a controller hinge timeout up to twice per session, each after a 250 ms pause with a fresh sequence number. If the controller reports closed or still times out, `--check` uses the remaining time for up to four observation rounds. It returns 3 (inconclusive) even if later readings show open. Invalid responses or a changed device still stop the run.
 
-**Timing test.** After verifying controller 1.9.12, `--diagnose` starts up to 12 rounds within 75 seconds. Each read gets up to five seconds. A closed or missing controller reading skips audio queries for that round. Each fresh audio zero after a confirmed open reading leads to a single version request. The tool cycles through 50, 25 and 100 ms targets and reports replies per attempt. The counts describe a small sample. They cannot establish a safe write time. Diagnostics never request a settings change, ask for confirmation or carry timing or selections into a later run.
+**Timing test.** After verifying controller 1.9.12, `--diagnose` starts up to 12 rounds within 75 seconds. Each read gets up to five seconds. If no controller reading confirms open, the log still includes the audio observations and the command returns 3.
+
+**Observation rounds in USB report v2.** Both read-only paths record the controller and audio hinge states separately. A controller `00` or timeout no longer prevents the audio query. Each round tries one audio version or update status request. The first valid 4A394 response allows a status read in the next round. The tool then interleaves status reads with version reads so they do not compete for the same startup interval.
+
+- After an audio `00`, the timing test cycles version reads across 50, 25 and 100 ms targets. The short check and timed status reads use 50 ms.
+- After an audio `01` or timeout, the tool tries a direct read. These replies count toward the totals and stay separate from the timing comparison.
+- A repeated current/pending pair and matching status fields describe the saved state. They cannot establish the physical hinge position or a safe write time. A controller and audio chip that both report `00` do not show the open/closed mismatch seen in the original recovery.
+
+**Repair remains separate.** It has no extra controller hinge retries or observation rounds. It requires open readings before offering confirmation, during the fresh checks before cleanup and during verification. No diagnostic results carry into repair mode.
 
 **Saving reports.** The tool collects the report in memory and writes it after USB work finishes. Each save creates a new text file. The last line records the exit code. A terminal save failure prints the report for copying and preserves the original result.
 
