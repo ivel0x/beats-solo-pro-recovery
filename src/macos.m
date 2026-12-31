@@ -123,10 +123,10 @@ static Result exchange(void *context, Request req, uint8_t seq, double cue, doub
     return OK;
 }
 
-static bool confirm(void *context, Selection selection) {
+static bool confirm(void *context, Selection selection, bool closedHinge) {
     USB *u = context;
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return false;
-    if (!confirmSelection(stdin, stdout, selection)) return false;
+    if (!confirmSelection(stdin, stdout, selection, closedHinge)) return false;
     u->permission = true;
     return true;
 }
@@ -141,7 +141,7 @@ static int sessionLock(void) {
 
 typedef enum { CHECK, REPAIR, DIAGNOSE } Mode;
 
-static int runUSB(Link *link, Mode mode) {
+static int runUSB(Link *link, Mode mode, bool closedHinge) {
     USB usb = {.device = findSolo()};
     if (!usb.device) {
         say(link, "Expected exactly one supported Solo Pro USB interface. Check your data cable and model.\n");
@@ -158,7 +158,7 @@ static int runUSB(Link *link, Mode mode) {
     IOHIDDeviceScheduleWithRunLoop(usb.device, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
     link->context = &usb;
     waitUntil(&usb, seconds(NULL) + .38);
-    Outcome outcome = mode == DIAGNOSE ? runDiagnostics(link) : runSession(link, mode == REPAIR);
+    Outcome outcome = mode == DIAGNOSE ? runDiagnostics(link) : runSession(link, mode == REPAIR, closedHinge);
     IOHIDDeviceUnscheduleFromRunLoop(usb.device, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
     IOHIDDeviceClose(usb.device, 0);
     CFRelease(usb.device);
@@ -170,7 +170,7 @@ static int runUSB(Link *link, Mode mode) {
     return outcome;
 }
 
-static int runMode(Link *link, Mode mode) {
+static int runMode(Link *link, Mode mode, bool closedHinge) {
     if (mode == REPAIR && (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))) {
         say(link, "Repair requires an interactive terminal. No settings change sent.\n");
         return CANCELED;
@@ -180,7 +180,7 @@ static int runMode(Link *link, Mode mode) {
         say(link, "Could not take the session lock. Close other copies of this tool.\n");
         return UNAVAILABLE;
     }
-    int result = runUSB(link, mode);
+    int result = runUSB(link, mode, closedHinge);
     close(lock);
     return result;
 }
@@ -206,11 +206,12 @@ static void saveReport(const char *data, size_t length) {
 }
 
 static int usage(int code) {
-    puts("Usage: ./solo-pro [--check | --diagnose | --repair] [--log]\n"
+    puts("Usage: ./solo-pro [--check | --diagnose | --repair] [--closed-hinge] [--log]\n"
          "  --check     Read-only check (default)\n"
          "  --diagnose  Read-only USB diagnostics and local GitHub issue log\n"
          "  --repair    Confirm the selection, then try one update cleanup\n"
-         "              All matches except 01 AE require an extra experimental opt-in.\n"
+         "              Only the original open 01 AE case skips the extra experimental prompt.\n"
+         "  --closed-hinge  Experimental check or repair when both cups are open but both chips report closed\n"
          "  --log       Save a new solo-pro-*.txt log in the current folder\n"
          "Beats Solo Pro A1881 only. Review README.md before any change.");
     return code;
@@ -220,16 +221,18 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         setbuf(stdout, NULL);
         Mode mode = CHECK;
-        bool selected = false, save = false;
+        bool selected = false, save = false, closedHinge = false;
         if (argc == 2 && !strcmp(argv[1], "--help")) return usage(SUCCESS);
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--log") && !save) { save = true; continue; }
+            if (!strcmp(argv[i], "--closed-hinge") && !closedHinge) { closedHinge = true; continue; }
             if (selected) return usage(USAGE);
             if (!strcmp(argv[i], "--repair")) mode = REPAIR;
             else if (!strcmp(argv[i], "--diagnose")) mode = DIAGNOSE;
             else if (strcmp(argv[i], "--check")) return usage(USAGE);
             selected = true;
         }
+        if (mode == DIAGNOSE && closedHinge) return usage(USAGE);
         Link link = {.out=stdout, .now=seconds, .waitUntil=waitUntil, .connected=connected,
                      .confirm=mode == REPAIR ? confirm : NULL, .exchange=exchange};
         char *data = NULL;
@@ -247,7 +250,7 @@ int main(int argc, char **argv) {
                     mode == DIAGNOSE ? "diagnose" : mode == REPAIR ? "repair" : "check",
                     (long)os.majorVersion, (long)os.minorVersion);
         }
-        int result = runMode(&link, mode);
+        int result = runMode(&link, mode, closedHinge);
         if (link.report) {
             fprintf(link.report, "exit=%d\n", result);
             bool failed = ferror(link.report);

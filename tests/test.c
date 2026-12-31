@@ -14,15 +14,19 @@ static const uint8_t knownClear[64] = {
     2,0xff,0xb2,13,0,0x6d,0x22,0x11,0xde,2,0x5f,0xb9,0x4f,0xc6
 };
 
-static bool approve(uint8_t current, uint8_t pending, const char *answer) {
+static bool approveMode(uint8_t current, uint8_t pending, const char *answer, bool closedHinge) {
     FILE *in = tmpfile(), *out = tmpfile();
     assert(in && out);
     fputs(answer, in);
     rewind(in);
-    bool approved = confirmSelection(in, out, (Selection){current, pending});
+    bool approved = confirmSelection(in, out, (Selection){current, pending}, closedHinge);
     fclose(in);
     fclose(out);
     return approved;
+}
+
+static bool approve(uint8_t current, uint8_t pending, const char *answer) {
+    return approveMode(current, pending, answer, false);
 }
 
 static void wireTests(void) {
@@ -82,6 +86,13 @@ static void wireTests(void) {
     assert(approve(0, 0xae, "EXPERIMENTAL\nCLEAR 00 AE\n"));
     assert(!approve(2, 0x92, "EXPERIMENTAL\nCLEAR 92\n"));
     assert(!approve(0, 1, "EXPERIMENTAL\nCLEAR 00 01\n"));
+    assert(approveMode(1, 0x0c, "EXPERIMENTAL\nCUPS OPEN CLEAR 01 0C\n", true));
+    assert(approveMode(0, 0xb7, "EXPERIMENTAL\nCUPS OPEN CLEAR 00 B7\n", true));
+    assert(!approveMode(1, 0x0c, "EXPERIMENTAL\nCLEAR 0C\n", true));
+    assert(!approveMode(1, 0x0c, "EXPERIMENTAL\nCUPS OPEN CLEAR 00 0C\n", true));
+    assert(!approveMode(1, 0xae, "CUPS OPEN CLEAR 01 AE\n", true));
+    assert(!approveMode(1, 0xae, "EXPERIMENTAL\nCUPS OPEN CLEAR 01 0C\n", true));
+    assert(!approveMode(1, 0xff, "EXPERIMENTAL\nCUPS OPEN CLEAR 01 FF\n", true));
 }
 
 typedef enum {
@@ -92,7 +103,8 @@ typedef enum {
     LOST_ACK, IO_ERROR, UNCHANGED, GONE_AFTER_WRITE, SLOW_AFTER, BAD_LAST, CLOSED_AFTER,
     SLOT_AFTER, SLOT_LAST, HINGE_TIMEOUT, MISS_ONCE, LATE_HINGE, PROBE_OFFSETS,
     CLOSED_ONCE, CLOSED_RESPONSIVE, CLOSED_SILENT, NO_AUDIO,
-    CLOSED_APPROVED, CLOSED_AT_CUE, CLOSED_VERIFY
+    CLOSED_APPROVED, CLOSED_AT_CUE, CLOSED_VERIFY,
+    OPEN_AT_START, OPEN_APPROVED, OPEN_AT_CUE, AUDIO_OPEN_AT_CUE, AUDIO_TIMEOUT_AT_CUE, CONTROLLER_TIMEOUT_AT_CUE
 } Case;
 
 typedef struct {
@@ -100,7 +112,7 @@ typedef struct {
     double time, zero;
     bool confirmed, gone, sequences[256];
     int prompts, writes, versions, transfers, verification, hingeReads, opens;
-    bool diagnose;
+    bool diagnose, closedHinge;
     unsigned statusOffset;
     uint8_t current, pending;
 } Fake;
@@ -115,8 +127,9 @@ static void fakeWait(void *ctx, double until) {
         if (f->scenario == GONE_BEFORE_WRITE) f->gone = true;
     }
 }
-static bool fakeConfirm(void *ctx, Selection selection) {
+static bool fakeConfirm(void *ctx, Selection selection, bool closedHinge) {
     Fake *f = ctx;
+    assert(closedHinge == f->closedHinge);
     assert(f->versions == 2 && f->transfers == 1 && !f->writes);
     assert(selection.current == f->current && selection.pending == f->pending);
     assert(f->current <= 1 && f->pending >= 2 && f->pending <= 0xfe);
@@ -147,7 +160,8 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
         break;
     case CONTROLLER_HINGE:
         f->opens++;
-        if (c == HINGE_TIMEOUT || (c == MISS_ONCE && f->opens == 1)) {
+        if (c == HINGE_TIMEOUT || (c == MISS_ONCE && f->opens == 1) ||
+            (c == CONTROLLER_TIMEOUT_AT_CUE && f->transfers == 2)) {
             f->time += timeout;
             return TIMEOUT;
         }
@@ -158,15 +172,20 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
         data[0] = !(c == CLOSED || c == CLOSED_RESPONSIVE || c == CLOSED_SILENT || c == NO_AUDIO ||
                     (c == CLOSED_ONCE && f->opens == 1) || (c == CLOSED_APPROVED && f->confirmed) ||
                     (c == CLOSED_AT_CUE && f->transfers == 2) || (c == CLOSED_VERIFY && f->writes));
+        if (f->closedHinge && !f->writes)
+            data[0] = c == OPEN_AT_START || (c == OPEN_APPROVED && f->confirmed) ||
+                      (c == OPEN_AT_CUE && f->transfers == 2);
         break;
     case AUDIO_HINGE:
         f->hingeReads++;
-        if (c == SILENT || c == CLOSED_SILENT || c == NO_AUDIO) { f->time += timeout; return TIMEOUT; }
+        if (c == SILENT || c == CLOSED_SILENT || c == NO_AUDIO ||
+            (c == AUDIO_TIMEOUT_AT_CUE && f->transfers == 2)) { f->time += timeout; return TIMEOUT; }
         if (f->writes || c == HEALTHY || c == FAST_OPEN || c == CLOSED_RESPONSIVE) {
-            data[0] = c != CLOSED_AFTER;
+            data[0] = c != CLOSED_AFTER && !(f->closedHinge && c == CLOSED);
         } else {
             delay = .412;
-            if (c == ORIGINAL && f->hingeReads == 3) data[0] = 1;
+            if (c == ORIGINAL && f->hingeReads == 3 && !f->closedHinge) data[0] = 1;
+            if (c == AUDIO_OPEN_AT_CUE && f->transfers == 2) data[0] = 1;
             if (c == STALE_STATUS && f->transfers == 2) {
                 f->time += 25;
             }
@@ -252,7 +271,7 @@ static void simulate(Case c, bool repair, Outcome expected, int writes, unsigned
     FILE *log = tmpfile();
     assert(log);
     Link link = {&f, log, fakeNow, fakeWait, fakeConnected, fakeConfirm, fakeExchange, NULL};
-    Outcome actual = runSession(&link, repair);
+    Outcome actual = runSession(&link, repair, false);
     if (actual != expected || f.writes != writes) {
         fprintf(stderr, "case %d: expected %d/%d, got %d/%d\n", c, expected, writes, actual, f.writes);
         rewind(log);
@@ -333,8 +352,65 @@ static void diagnostic(Case c, Outcome expected, const char *marker) {
     count++;
 }
 
+static void closedCase(Case c, uint8_t current, uint8_t pending, bool repair, Outcome expected, int writes) {
+    Fake f = {.scenario=c, .current=current, .pending=pending, .closedHinge=true, .statusOffset=21};
+    FILE *output = tmpfile(), *report = tmpfile();
+    assert(output && report);
+    Link link = {&f, output, fakeNow, fakeWait, fakeConnected, fakeConfirm, fakeExchange, report};
+    Outcome result = runSession(&link, repair, true);
+    char text[8192] = {0};
+    rewind(report);
+    size_t n = fread(text, 1, sizeof text - 1, report);
+    assert(n && n < sizeof text - 1);
+    if (result != expected || f.writes != writes)
+        fprintf(stderr, "Closed case %d, %02X %02X, got %d/%d\n%s", c, current, pending, result, f.writes, text);
+    assert(result == expected && f.writes == writes);
+    assert(strstr(text, "Experimental hinge check") && !strstr(text, "Matched the 01 AE"));
+    assert(!strstr(text, "CUPS OPEN CLEAR"));
+    if (!repair || pending < 2 || pending == 0xff || current > 1) assert(f.prompts == 0);
+    if (result == POSSIBLE) assert(f.versions == 2 && f.transfers == 1);
+    if (writes) assert(f.prompts == 1 && f.transfers == 2 && f.versions == 3);
+    if (writes && result == SUCCESS) assert(f.verification == 3 && strstr(text, "USB verification passed"));
+    if (result == UNCERTAIN) assert(strstr(text, "Do not repeat") && !strstr(text, "USB verification passed"));
+    if (writes && (c == CLOSED || c == CLOSED_AFTER || c == SLOW_AFTER))
+        assert(f.verification == 3 && strstr(text, "Three 01 FF readings"));
+    if (c == OPEN_AT_CUE || c == OPEN_APPROVED || c == AUDIO_OPEN_AT_CUE ||
+        c == CONTROLLER_TIMEOUT_AT_CUE || c == AUDIO_TIMEOUT_AT_CUE) assert(f.confirmed);
+    fclose(output);
+    fclose(report);
+    count++;
+}
+
+static void closedTests(void) {
+    // Same bytes as the Windows log. Only the read-only part was observed.
+    closedCase(CLOSED, 1, 0x0c, false, POSSIBLE, 0);
+    closedCase(CLOSED, 1, 0x0c, true, UNCERTAIN, 1);
+    closedCase(ORIGINAL, 1, 0x0c, true, SUCCESS, 1);
+    closedCase(DECLINE, 1, 0x0c, true, CANCELED, 0);
+    closedCase(ORIGINAL, 2, 0x0c, true, STOP, 0);
+    closedCase(HINGE_TIMEOUT, 1, 0x0c, false, STOP, 0);
+    simulate(CLOSED, true, STOP, 0, 0, 1, 0x0c);
+    Case refuse[] = {OPEN_AT_START, OPEN_APPROVED, OPEN_AT_CUE, AUDIO_OPEN_AT_CUE, AUDIO_TIMEOUT_AT_CUE,
+                     CONTROLLER_TIMEOUT_AT_CUE, CLOSED_RESPONSIVE, SILENT, HINGE_TIMEOUT, LATE_HINGE,
+                     CHANGED_EARLY, CHANGED_LATE, SLOT_EARLY, SLOT_LATE, CHANGED_STATUS, DIFFERENT_STATUS,
+                     STATUS_TIMEOUT, BAD_MCU, BAD_AUDIO, CHANGED_MCU, CHANGED_AUDIO, SWAP, STALE_STATUS,
+                     LATE_WAKE, GONE_BEFORE_WRITE};
+    for (size_t i = 0; i < sizeof refuse / sizeof *refuse; i++)
+        closedCase(refuse[i], 1, 0x0c, true, STOP, 0);
+    Case uncertain[] = {LOST_ACK, IO_ERROR, UNCHANGED, GONE_AFTER_WRITE, SLOW_AFTER, BAD_LAST,
+                        CLOSED_AFTER, SLOT_AFTER, SLOT_LAST};
+    for (size_t i = 0; i < sizeof uncertain / sizeof *uncertain; i++)
+        closedCase(uncertain[i], 1, 0x0c, true, UNCERTAIN, 1);
+    for (unsigned slot = 0; slot < 2; slot++)
+        for (unsigned p = 0; p < 256; p++) {
+            closedCase(ORIGINAL, slot, p, false, p < 2 ? STOP : p == 255 ? SUCCESS : POSSIBLE, 0);
+            closedCase(ORIGINAL, slot, p, true, p < 2 ? STOP : SUCCESS, p >= 2 && p < 255);
+        }
+}
+
 int main(void) {
     wireTests();
+    closedTests();
     diagnostic(CLOSED, STOP, "12 closed");
     diagnostic(CLOSED_RESPONSIVE, STOP, "Audio hinge 01");
     diagnostic(CLOSED_SILENT, STOP, "Audio hinge timeout");

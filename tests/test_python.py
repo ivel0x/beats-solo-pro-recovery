@@ -30,8 +30,9 @@ def response(command, seq, payload, status=0):
 class SimulatedHeadset:
     """Clock and scripted responses for the original case and refusal paths."""
 
-    def __init__(self, fault="", lookup=0, pending=0xAE, current=1):
+    def __init__(self, fault="", lookup=0, pending=0xAE, current=1, reports_closed=False):
         self.fault = fault
+        self.reports_closed = reports_closed
         self.lookup = lookup
         self.current = current
         self.pending = pending
@@ -67,7 +68,7 @@ class SimulatedHeadset:
             if self.fault == "stale ack":
                 self.reads.append((0, response(0x1122, 0x6d, b"\xde")))
 
-    def confirm(self, selection):
+    def confirm(self, selection, *, closed_hinge=False):
         if self.versions != 2 or self.statuses != 1 or self.writes:
             raise AssertionError("Approval offered too early")
         if selection != (self.current, self.pending) or not 2 <= self.pending <= 254:
@@ -76,6 +77,8 @@ class SimulatedHeadset:
         self.sleep(45)
         if self.fault == "cancel":
             return "cancel"
+        if closed_hinge:
+            return f"CUPS OPEN CLEAR {self.current:02X} {self.pending:02X}"
         return f"CLEAR 00 {self.pending:02X}" if self.current == 0 else f"CLEAR {self.pending:02X}"
 
     def write(self, tx):
@@ -97,22 +100,29 @@ class SimulatedHeadset:
                 data = bytes(26)
         elif command == 0x0432:
             self.opens += 1
-            if fault == "timeout" or (fault == "first missing" and self.opens == 1):
+            if (fault == "timeout" or (fault == "first missing" and self.opens == 1) or
+                    (fault == "controller missing at cue" and self.statuses == 2)):
                 return 64
             if fault == "late hinge":
                 delay = 2.15
             closed = (fault in ("folded", "folded responsive", "folded silent", "no audio") or
+                      fault == "both stay closed" or (self.reports_closed and not self.writes) or
                       (fault == "closed once" and self.opens == 1) or
                       (fault == "closed after approval" and self.confirmed) or
                       (fault == "closed before cleanup" and self.statuses == 2) or
                       (fault == "closed during verification" and self.writes))
+            if ((fault == "open after approval" and self.confirmed) or
+                    (fault == "open at cue" and self.statuses == 2)):
+                closed = False
             data = b"\x00" if closed else b"\x01"
         elif command == 0x1432:
             self.audio_hinges += 1
-            if fault in ("silent", "folded silent", "no audio"):
+            if (fault in ("silent", "folded silent", "no audio") or
+                    (fault == "audio missing at cue" and self.statuses == 2)):
                 return 64
-            if self.writes or fault in ("healthy", "responsive", "folded responsive"):
-                data = b"\x01" if fault != "closed after" else b"\x00"
+            if (self.writes or fault in ("healthy", "responsive", "folded responsive") or
+                    (fault == "audio open at cue" and self.statuses == 2)):
+                data = b"\x00" if fault in ("closed after", "both stay closed") else b"\x01"
             else:
                 delay = .413
                 self.cue = self.time + delay
@@ -377,7 +387,7 @@ class Sessions(unittest.TestCase):
             for answer in answers:
                 with self.subTest(current=current, pending=pending, answer=answer):
                     unit = SimulatedHeadset(current=current, pending=pending)
-                    self.assertEqual(unit.session.run(lambda selection: answer), 5)
+                    self.assertEqual(unit.session.run(lambda selection, **kwargs: answer), 5)
                     self.assertFalse(unit.writes)
 
     def test_status_diagnostics(self):
@@ -524,6 +534,65 @@ class Diagnostics(unittest.TestCase):
         self.assertEqual(unit.writes, [app.CLEAR_REPORT])
         self.assertFalse(unit.proofs)
 
+    def test_closed_hinge_uses_existing_selection_range(self):
+        for current, pending, repair in product(range(2), range(256), (False, True)):
+            with self.subTest(current=current, pending=pending, repair=repair):
+                unit = SimulatedHeadset(current=current, pending=pending, reports_closed=True)
+                confirm = unit.confirm if repair else None
+                if pending in (0, 1):
+                    with self.assertRaises(app.Stop):
+                        unit.session.run(confirm, closed_hinge=True)
+                else:
+                    result = unit.session.run(confirm, closed_hinge=True)
+                    self.assertEqual(result, 0 if pending == 255 or repair else app.POSSIBLE)
+                approved = repair and 2 <= pending <= 254
+                self.assertEqual(unit.confirmed, approved)
+                self.assertEqual(unit.writes, [app.CLEAR_REPORT] if approved else [])
+                self.assertNotIn("Matched the 01 AE", "\n".join(unit.events))
+
+    def test_closed_hinge_requires_explicit_consistent_readings(self):
+        for fault in ("timeout", "late hinge", "first missing", "silent", "responsive", "early change",
+                      "controller", "firmware", "early slot", "different status", "status timeout",
+                      "firmware changed", "controller changed", "changed current", "late change", "swap",
+                      "open after approval", "open at cue", "controller missing at cue", "audio open at cue",
+                      "audio missing at cue", "expired", "late", *app.STATUS_FIELDS):
+            with self.subTest(fault=fault):
+                unit = SimulatedHeadset(fault, pending=0x0C, reports_closed=True)
+                with self.assertRaises(app.Stop):
+                    unit.session.run(unit.confirm, closed_hinge=True)
+                self.assertFalse(unit.writes)
+                if "cue" in str(fault):
+                    self.assertTrue(unit.confirmed)
+        for closed in (True, False):
+            unit = SimulatedHeadset(pending=0x0C, reports_closed=closed)
+            with self.assertRaises(app.Stop):
+                unit.session.run(unit.confirm, closed_hinge=not closed)
+            self.assertFalse(unit.confirmed)
+            self.assertFalse(unit.writes)
+        with self.assertRaises(ValueError):
+            app.run(print, closed_hinge=True, diagnose=True)
+
+    def test_closed_hinge_confirmation_and_verification(self):
+        for answer in ("CLEAR 0C", "CUPS OPEN CLEAR 00 0C", "CUPS OPEN CLEAR 01 AE", None):
+            unit = SimulatedHeadset(pending=0x0C, reports_closed=True)
+            self.assertEqual(unit.session.run(lambda *a, **kw: answer, closed_hinge=True), 5)
+            self.assertFalse(unit.writes)
+        for fault in ("both stay closed", "closed after", "slow", "slot last", "unchanged",
+                      "missing ack", "failed transfer", "wrong echo"):
+            with self.subTest(fault=fault):
+                unit = SimulatedHeadset(fault, pending=0x0C, reports_closed=True)
+                self.assertEqual(unit.session.run(unit.confirm, closed_hinge=True), 4)
+                self.assertEqual(unit.writes, [app.CLEAR_REPORT])
+                text = "\n".join(unit.events)
+                self.assertIn(app.UNCERTAIN, text)
+                self.assertNotIn(app.VERIFIED, text)
+                if fault in ("both stay closed", "closed after", "slow"):
+                    self.assertEqual(unit.proofs, 3)
+                    self.assertIn("Three 01 FF readings", text)
+                with self.assertRaises(app.Stop):
+                    unit.session.run(unit.confirm, closed_hinge=True)
+                self.assertEqual(len(unit.writes), 1)
+
     def test_log_output_and_privacy(self):
         with tempfile.TemporaryDirectory() as folder:
             for mode, code in [("diagnose", 0), ("check", 6), ("repair", 0)]:
@@ -557,6 +626,40 @@ class Diagnostics(unittest.TestCase):
 
 
 class CommandLine(unittest.TestCase):
+    def test_closed_hinge_commands(self):
+        for args, code, answers in [
+                (["--closed-hinge"], 6, []),
+                (["--check", "--closed-hinge"], 6, []),
+                (["--repair"], 3, []),
+                (["--repair", "--closed-hinge"], 5, ["CLEAR 0C"]),
+                (["--repair", "--closed-hinge"], 5, ["EXPERIMENTAL", "CLEAR 0C"]),
+                (["--repair", "--closed-hinge"], 4, ["EXPERIMENTAL", "CUPS OPEN CLEAR 01 0C"])]:
+            unit = SimulatedHeadset("both stay closed", pending=0x0C)
+            terminal = io.StringIO()
+            terminal.isatty = lambda: True
+            session_type = app.Session
+
+            def answer(question):
+                if question.startswith("Type CUPS OPEN CLEAR"):
+                    unit.confirmed = True
+                return answers.pop(0)
+
+            with self.subTest(args=args, code=code), patch.object(sys, "stdin", terminal), \
+                 redirect_stdout(terminal), patch("builtins.input", side_effect=answer), \
+                 patch.object(app, "usb_device", return_value=nullcontext((unit, unit.check_same))), \
+                 patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)):
+                self.assertEqual(app.main(args), code)
+                self.assertFalse(answers)
+                self.assertEqual(len(unit.writes), int(code == 4))
+
+    def test_closed_hinge_always_requires_extra_consent(self):
+        for pair in [(1, 0xAE), (1, 0x0C), (0, 0x92)]:
+            expected = f"CUPS OPEN CLEAR {pair[0]:02X} {pair[1]:02X}"
+            with redirect_stdout(io.StringIO()), patch("builtins.input", side_effect=["EXPERIMENTAL", expected]) as ask:
+                self.assertEqual(app.prompt(pair, closed_hinge=True), expected)
+                self.assertIn("EXPERIMENTAL", ask.call_args_list[0].args[0])
+                self.assertIn(expected, ask.call_args_list[1].args[0])
+
     def test_dynamic_prompt(self):
         for selection, answers, expected in [
                 ((1, 0xAE), ["CLEAR AE"], "CLEAR AE"),
@@ -575,6 +678,7 @@ class CommandLine(unittest.TestCase):
 
     def test_usage_and_help(self):
         for args, code in [(["--chekc"], 64), (["--repair", "--check"], 64),
+                           (["--diagnose", "--closed-hinge"], 64), (["--gui", "--closed-hinge"], 64),
                            (["--diagnose", "--repair"], 64), (["--gui", "--log"], 64),
                            (["--rep"], 64), (["--help"], 0)]:
             with self.subTest(args=args), patch.object(app, "usb_device") as usb:
@@ -609,10 +713,9 @@ class CommandLine(unittest.TestCase):
 
 
 class Window(unittest.TestCase):
-    def test_review_close_and_uncertain_result(self):
+    def setUp(self):
         try:
             import tkinter as tk
-            from tkinter import messagebox, simpledialog, ttk, filedialog
         except ImportError:
             self.skipTest("Tkinter unavailable")
         try:
@@ -621,6 +724,93 @@ class Window(unittest.TestCase):
             self.skipTest("No display available")
         root.withdraw()
         self.addCleanup(root.destroy)
+        self.root = root
+
+    def finish(self, check):
+        deadline = time.perf_counter() + 3
+        while check.instate(["disabled"]):
+            self.assertLess(time.perf_counter(), deadline, "Window did not finish")
+            self.root.update()
+            time.sleep(.005)
+
+    def test_closed_hinge_checkbox(self):
+        import tkinter as tk
+        from tkinter import messagebox, simpledialog, ttk, filedialog
+        root = self.root
+        session_type = app.Session
+        units = iter([SimulatedHeadset("both stay closed", pending=0x0C) for _ in range(6)])
+        active = None
+
+        def next_device():
+            nonlocal active
+            active = next(units)
+            return nullcontext((active, active.check_same))
+
+        def confirm(title, question, parent):
+            self.assertIn("CUPS OPEN CLEAR 01 0C", question)
+            return active.confirm((1, 0x0C), closed_hinge=True)
+
+        def exercise_window():
+            option = next(w for w in root.winfo_children() if isinstance(w, ttk.Checkbutton))
+            bar = next(w for w in root.winfo_children() if isinstance(w, tk.Frame))
+            check, repair, diagnose, save = [w for w in bar.winfo_children() if isinstance(w, ttk.Button)]
+            self.assertTrue(option.instate(["!selected"]))
+            check.invoke()
+            self.finish(check)
+            self.assertTrue(repair.instate(["disabled"]))
+            option.invoke()
+            diagnose.invoke()
+            self.finish(check)
+            self.assertTrue(repair.instate(["disabled"]))
+            self.assertFalse(active.writes)
+
+            check.invoke()
+            self.assertTrue(option.instate(["disabled"]))
+            self.finish(check)
+            self.assertTrue(any(w.cget("text") == "Potential match · 01 0C"
+                                for w in root.winfo_children() if isinstance(w, tk.Label)))
+            self.assertTrue(repair.instate(["!disabled"]))
+            self.assertFalse(active.writes)
+            option.invoke()
+            option.invoke()
+            self.assertTrue(repair.instate(["disabled"]))
+            check.invoke()
+            self.finish(check)
+            self.assertTrue(repair.instate(["!disabled"]))
+            consent.assert_not_called()
+            repair.invoke()
+            self.finish(check)
+            self.assertIn("physically unfolded", consent.call_args.args[1])
+            self.assertEqual(consent.call_args.kwargs["default"], "cancel")
+            typed.assert_called_once()
+            self.assertEqual(active.writes, [app.CLEAR_REPORT])
+            self.assertTrue(repair.instate(["disabled"]))
+            save.invoke()
+            report, = Path(folder).glob("solo-pro-*.txt")
+            contents = report.read_text(encoding="utf-8")
+            for phrase in ("mode=repair", "Experimental hinge check", "current=01 pending=0C",
+                           "Three 01 FF readings", "Do not repeat", "exit=4"):
+                self.assertIn(phrase, contents)
+            self.assertNotIn("CUPS OPEN CLEAR", contents)
+            self.assertEqual(contents.count(" cleanup ack "), 1)
+            check.invoke()
+            self.finish(check)
+            self.assertTrue(repair.instate(["disabled"]))
+
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(filedialog, "askdirectory", return_value=folder),
+              patch.object(tk, "Tk", return_value=root),
+              patch.object(root, "mainloop", exercise_window),
+              patch.object(app, "usb_device", next_device),
+              patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)),
+              patch.object(messagebox, "askokcancel", return_value=True) as consent,
+              patch.object(simpledialog, "askstring", side_effect=confirm) as typed):
+            self.assertEqual(app.gui(), 0)
+
+    def test_review_close_and_uncertain_result(self):
+        import tkinter as tk
+        from tkinter import messagebox, simpledialog, ttk, filedialog
+        root = self.root
 
         # Exercise the real worker, checks, queue and consent logic with fake USB.
         units = iter([SimulatedHeadset(), SimulatedHeadset("folded"), SimulatedHeadset("folded"),
@@ -652,11 +842,7 @@ class Window(unittest.TestCase):
             log = next(w for w in root.winfo_children() if isinstance(w, tk.Text))
 
             def finish():
-                deadline = time.perf_counter() + 3
-                while check.instate(["disabled"]):
-                    self.assertLess(time.perf_counter(), deadline, "Window did not finish")
-                    root.update()
-                    time.sleep(.005)
+                self.finish(check)
 
             self.assertTrue(repair.instate(["disabled"]))
             self.assertTrue(save.instate(["disabled"]))

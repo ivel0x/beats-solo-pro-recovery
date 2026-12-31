@@ -67,18 +67,32 @@ In the terminal, replace `--check` with `--diagnose` in your original command. F
 
 The test takes up to about 90 seconds and automatically saves a text log. To record a regular check, use `--check --log`. You can also add `--log` when running a repair for the first time. **Never repeat a repair to produce a log.** [Review and share the log](../README.md#usb-diagnostics-and-github-issues)
 
+## When open cups report closed
+
+Use this **experimental** option only for non-pairing Solo Pro headphones with white flashes and repeating taps, fully unfolded cups, and consistent `00` replies from **both** chips in the diagnostic log. No one has verified this repair on headphones with those hinge readings. A hinge fault could still prevent pairing. A write could interrupt an update or leave the headphones unusable. Stop if an update is running.
+
+1. If you already have the window working, close it, replace just [solo_pro.py](../solo_pro.py) and reopen the window as before. Keep the cups fully unfolded and still.
+2. Tick **Both cups are open but report closed (experimental)**. Click **Check headphones**. This step is read-only. Changing the checkbox requires a fresh check.
+3. For a **potential match**, verify that the two values match your earlier log. If you choose to proceed, select **Review repair…**. Read the warning and type the exact phrase shown. For example, a headset reporting `01 0C` asks for `CUPS OPEN CLEAR 01 0C`. The tool reads these bytes automatically. There is no setting to enter a different value.
+4. Keep the cable connected until the program finishes. Click **Save log…** before closing the window or starting another check. Unplug, fold for 10 seconds, reopen and test pairing and playback.
+
+If you prefer PowerShell, run `.\.venv\Scripts\python.exe solo_pro.py --check --closed-hinge` in the existing environment. For an approved attempt replace `--check` with `--repair --log`. The terminal asks for `EXPERIMENTAL` before the phrase shown.
+
+**Do not repeat the repair.** Even after three readings of the original slot with pending `FF`, the tool will report an uncertain outcome if the hinges still read closed or the replies are slow. You can share the saved log and what happened with Bluetooth.
+
 ## Results and risks
 
 The read-only check may take about 80 seconds. It requires the expected USB interface, report sizes, firmware, startup pattern and update status. Two timed readings must agree on both the active slot (`00` or `01`) and the pending byte (`02`–`FE`). A changing value, a pending target of `00` or `01`, no pending selection (`FF`) or an inconclusive result means **stop**.
 
-In the terminal, exit code `2` means the read-only check matched `01 AE`, the only confirmed case. Code `6` means a **potential match** with another combination, including `00 92` or `00 AE`. Invalid arguments return `64`. See [all terminal exit codes](technical-notes.md#command-results).
+In the terminal, exit code `2` means the read-only check matched `01 AE` with the controller reporting open, the only confirmed case. Code `6` means a **potential match**, including all eligible cases with the closed hinge option. Invalid arguments return `64`. See [all terminal exit codes](technical-notes.md#command-results).
 
 **The repair is experimental and could leave the headphones unusable.** It changes saved update and retry state. There is no undo. Only consider it after reading the [case report](case-report.md) and [safeguards](technical-notes.md), if the headphones have the same symptoms and no real update is running.
 
 In the window, select **Check headphones**. An exact or potential match enables **Review repair…**. In a terminal, replace `--check` with `--repair` in the command you used. The program checks again before asking for approval.
 
-- For `01 AE`, type `CLEAR AE` to approve one attempt.
-- For a potential match, accept the extra warning in the window or type `EXPERIMENTAL` in the terminal. Then type the exact confirmation shown. For `01 B7` the phrase is `CLEAR B7`. For slot `00` include both bytes, such as `CLEAR 00 92` for `00 92`. We have no confirmed recovery for slot `00` and cannot say if it will stay active across a restart.
+- For `01 AE` with the controller reporting open, type `CLEAR AE` to approve one attempt.
+- With the closed hinge option, follow the [separate confirmation steps](#when-open-cups-report-closed) above.
+- For a potential match with the controller reporting open, accept the extra warning in the window or type `EXPERIMENTAL` in the terminal. Then type the exact confirmation shown. For `01 B7` the phrase is `CLEAR B7`. For slot `00` include both bytes, such as `CLEAR 00 92` for `00 92`. We have no confirmed recovery for slot `00` and cannot say if it will stay active across a restart.
 - Cancel or leave a prompt empty to decline. The tool stops if the selections change when it rechecks them.
 
 After approval it rechecks the device and waits for a fresh startup signal. It uses the original open device handle and verifies the USB path. A slow device lookup can use up the [46–81 ms timing window](technical-notes.md#timing-and-outcome). If the timing check fails, the script stops before sending the cleanup.
@@ -87,6 +101,6 @@ The port can send one cleanup per attempt. Leave the cable in place until the re
 
 ## What we tested
 
-The [offline tests](../tests/test_python.py) compare the report bytes with the original Mac procedure. They cover all 256 pending values on both slots, changes between readings, confirmation, terminal exit codes, backend selection, duplicate device listings, stray replies, expired update status, timing and failed verification. They need no HID library or connected device. The window test uses simulated headphones and skips automatically if Tk or a display is unavailable.
+The [offline tests](../tests/test_python.py) compare the report bytes with the original Mac procedure. They cover all 256 pending values on both slots with each hinge option, changes between readings, confirmation, terminal exit codes, backend selection, duplicate device listings, stray replies, expired update status, timing and failed verification. They need no HID library or connected device. The window tests use simulated headphones and skip automatically if Tk or a display is unavailable.
 
 We exercised the window and log export on macOS with simulated USB replies. We also ran the terminal tests in a Linux x86-64 container. We simulated the coarse Windows clock. **We have not verified the Python repair on Windows or on physical headphones.**

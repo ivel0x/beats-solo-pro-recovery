@@ -13,8 +13,8 @@ The protocol parser expects report ID 2 and a single B2P frame. It checks the fr
 | Query | Acceptance condition for repair |
 | --- | --- |
 | Controller version | First 12 payload bytes match 1.9.12 |
-| Controller hinge | Both cups open |
-| Audio hinge | A valid zero while the controller sees open. A timeout never counts. |
+| Controller hinge | Both cups physically open. The standard path requires an open reply. The [opt-in path](#closed-hinge-option) requires a closed reply. |
+| Audio hinge | A valid zero for each timing cue. A timeout never counts. |
 | Audio version | First 12 bytes match 40.1187016003000000.181 (4A394). Byte 24 is the active slot (`00` or `01`). Byte 25 is the pending value (`02`–`FE`). Both must stay the same until cleanup. |
 | Update status | The 25-byte reply matches the recorded fields. Offset 0 is `DE`, 1–2 are zero and 17–24 are `00 00 00 00 FF 00 00 00`. |
 
@@ -50,6 +50,16 @@ We found no separate meaning for values in `02`–`FE` in the paths reviewed. St
 
 In an earlier comparison on the faulty pair, 6 of 6 version requests sent about 50 ms after a zero worked. None of 6 at about 525 ms worked. The successful cleanup was sent 54.56 ms after a zero, and its reply arrived 328.99 ms after that zero. This is why the tool times the request from a fresh reply instead of using a fixed period.
 
+## Closed hinge option
+
+The [Windows diagnostic report](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1#issuecomment-8240240586) contained 12 closed readings from each chip, eight identical `01 0C` replies and three matching status replies. All three version reads targeting 50 ms succeeded. This is evidence of a consistent pending selection. It does not establish the cause of the hinge readings or prove that cleanup will work.
+
+The GUI checkbox and `--closed-hinge` select a separate hinge requirement for a check or repair. They are off by default. Every pre-write round requires an explicit `00` from each chip. An open reply, timeout on either hinge or invalid reply stops this path. The same firmware, eligible values, two timed version reads and update status checks apply. The checkbox never overrides either selection byte. Switching it invalidates the previous GUI check.
+
+All matches in this mode are experimental. Approval requires the extra consent step and `CUPS OPEN CLEAR` followed by both observed bytes, including the active slot. The same device must pass the fresh version, status and timing checks before the single fixed request. The tool only reads the hinge state. The cleanup packet contains no user-supplied value.
+
+During verification this mode can collect the three version readings even if either hinge still reports closed or replies are slow. Three readings of the same active slot with pending `FF` are reported separately. Complete USB verification still requires the acknowledgment, open hinges, expected firmware and normal reply times. A partial result returns 4 and must never prompt another attempt.
+
 ## Reading a USB log
 
 The report uses elapsed time from the start of the session. Each request has a sequence number (`seq`), a request name, an outcome and the elapsed milliseconds measured by the host. A timeout means no matching response reached the tool before the deadline. Late replies from earlier requests cannot satisfy a later one.
@@ -73,7 +83,7 @@ The report uses elapsed time from the start of the session. Each request has a s
 - After an audio `01` or timeout, the tool tries a direct read. These replies count toward the totals and stay separate from the timing comparison.
 - A repeated current/pending pair and matching status fields describe the saved state. They cannot establish the physical hinge position or a safe write time. A controller and audio chip that both report `00` do not show the open/closed mismatch seen in the original recovery.
 
-**Repair remains separate.** It has no extra controller hinge retries or observation rounds. It requires open readings before offering confirmation, during the fresh checks before cleanup and during verification. No diagnostic results carry into repair mode.
+**Repair remains separate.** It has no extra controller hinge retries or observation rounds. The standard path requires open controller readings before offering confirmation, during the fresh checks before cleanup and during verification. The [closed hinge option](#closed-hinge-option) requires its own checks. No diagnostic results carry into repair mode.
 
 **Saving reports.** The tool collects the report in memory and writes it after USB work finishes. Each save creates a new text file. The last line records the exit code. A terminal save failure prints the report for copying and preserves the original result.
 
@@ -96,11 +106,11 @@ A reset acknowledgment establishes receipt. We do not know whether the earlier f
 | --- | --- |
 | 0 | Timing test completed, no pending selection, or cleanup acknowledged and USB checks passed. Read the printed result. |
 | 1 | Tooling, USB access or session lock unavailable |
-| 2 | Read-only check matched the original `01 AE` case |
+| 2 | Read-only check matched the original `01 AE` case with the controller reporting open |
 | 3 | A check failed or the result was inconclusive before a write |
 | 4 | Attempt made, outcome uncertain. Do not run repair again. |
 | 5 | Canceled or no interactive terminal |
-| 6 | Read-only check found a potential match with an eligible pair other than `01 AE`. No verified recovery for that pair. |
+| 6 | Read-only check found a potential match. This includes every match with the closed hinge option. |
 | 64 | Invalid arguments |
 
 Run `sh tests/run.sh` to exercise the protocol and recovery decision logic with generated replies. The tests do not validate macOS USB timing, physical hardware or persistence. To review the implementation, see [macOS transport](../src/macos.m), [decision logic](../src/recovery.c) and [wire format](../src/protocol.c).

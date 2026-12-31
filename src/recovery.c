@@ -8,6 +8,7 @@ typedef struct {
     Selection selection;  // Pending is zero until the first eligible reading.
     double start, readLimit;
     unsigned retries;
+    bool closedHinge;
 } Session;
 
 static const double normalLimit = 1.85;
@@ -78,7 +79,7 @@ static bool controllerMatches(Session *s) {
            memcmp(r.data, controllerBuild, sizeof controllerBuild) == 0;
 }
 
-typedef enum { HINGE_OPEN, HINGE_UNCONFIRMED, HINGE_ERROR } HingeState;
+typedef enum { HINGE_OPEN, HINGE_CLOSED, HINGE_UNCONFIRMED, HINGE_ERROR } HingeState;
 
 static HingeState controllerHinge(Session *s) {
     for (;;) {
@@ -88,12 +89,7 @@ static HingeState controllerHinge(Session *s) {
             return HINGE_ERROR;
         }
         Result result = query(s, CONTROLLER_HINGE, &r);
-        if (result == OK) {
-            if (r.data[0] == 1) return HINGE_OPEN;
-            say(s->link, "Controller reports closed (00). Fully unfold both cups. "
-                         "If already open, run --diagnose.\n");
-            return HINGE_UNCONFIRMED;
-        }
+        if (result == OK) return r.data[0] == 1 ? HINGE_OPEN : HINGE_CLOSED;
         if (result != TIMEOUT) {
             say(s->link, "Controller hinge request failed. Check the USB connection.\n");
             return HINGE_ERROR;
@@ -141,21 +137,23 @@ static bool originalCase(Selection value) {
     return value.current == 1 && value.pending == 0xae;
 }
 
-bool confirmSelection(FILE *in, FILE *out, Selection value) {
+bool confirmSelection(FILE *in, FILE *out, Selection value, bool closedHinge) {
     if (!eligible(value)) return false;
-    char line[48], expected[16];
-    if (!originalCase(value)) {
-        fprintf(out, "No verified recovery for %02X %02X. Type EXPERIMENTAL to continue, "
+    char line[48], expected[48];
+    if (closedHinge || !originalCase(value)) {
+        fprintf(out, "No verified recovery for %02X %02X with these hinge readings. Type EXPERIMENTAL to continue, "
                      "or press Return to cancel > ", value.current, value.pending);
         fflush(out);
         if (!fgets(line, sizeof line, in) || strcmp(line, "EXPERIMENTAL\n")) return false;
     }
-    // Preserve slot 01's existing prompts. Slot 00 requires both bytes.
-    const char *slot = value.current == 0 ? "00 " : "";
-    snprintf(expected, sizeof expected, "CLEAR %s%02X\n", slot, value.pending);
-    fprintf(out, "Type CLEAR %s%02X to proceed once, or press Return to cancel > ", slot, value.pending);
+    if (closedHinge)
+        snprintf(expected, sizeof expected, "CUPS OPEN CLEAR %02X %02X", value.current, value.pending);
+    else
+        snprintf(expected, sizeof expected, "CLEAR %s%02X", value.current == 0 ? "00 " : "", value.pending);
+    fprintf(out, "Type %s to proceed once, or press Return to cancel > ", expected);
     fflush(out);
-    return fgets(line, sizeof line, in) && !strcmp(line, expected);
+    size_t n = strlen(expected);
+    return fgets(line, sizeof line, in) && !strncmp(line, expected, n) && line[n] == '\n';
 }
 
 // Measurements never set s->selection or qualify a device for repair. One
@@ -311,8 +309,7 @@ Outcome runDiagnostics(Link *link) {
     return measureAudio(&s, now(&s) + 75, true);
 }
 
-// Watch several independent startup windows. A zero is useful only if
-// the USB controller still sees the cups open. A timeout is never a zero.
+// Use fresh replies on every round. A timeout is never a closed reading.
 typedef enum { CHECK_ONLY, BEFORE_APPROVAL, AFTER_APPROVAL } Inspection;
 static Outcome inspect(Session *s, Inspection phase, double *cue) {
     Link *link = s->link;
@@ -334,8 +331,14 @@ static Outcome inspect(Session *s, Inspection phase, double *cue) {
         if (i && i % 5 == 0) say(link, "Still sampling the audio chip...\n");
         waitUntil(s, now(s) + delays[i % 6]);
         HingeState state = controllerHinge(s);
-        if (state != HINGE_OPEN) {
-            if (state == HINGE_UNCONFIRMED && phase == CHECK_ONLY) {
+        if (s->closedHinge) {
+            if (state == HINGE_OPEN) say(link, "Controller reports open. Stop and use the regular check.\n");
+            if (state != HINGE_CLOSED) return STOP;
+        } else if (state != HINGE_OPEN) {
+            if (state == HINGE_CLOSED)
+                say(link, "Controller reports closed (00). Fully unfold both cups. "
+                          "If already open, run --diagnose.\n");
+            if (state != HINGE_ERROR && phase == CHECK_ONLY) {
                 if (measureAudio(s, end, false) == SUCCESS)
                     say(link, "Hinge state was unconfirmed during the check. Repair remains blocked.\n");
             }
@@ -345,6 +348,10 @@ static Outcome inspect(Session *s, Inspection phase, double *cue) {
         Reply hinge;
         double start = now(s);
         Result result = query(s, AUDIO_HINGE, &hinge);
+        if (s->closedHinge && (result != OK || hinge.data[0] != 0)) {
+            say(link, "The closed hinge option requires a closed (00) reply from both chips on every check.\n");
+            return STOP;
+        }
         if (result == TIMEOUT) { stable = 0; continue; }
         if (result != OK) return STOP;
         bool zero = hinge.data[0] == 0;
@@ -406,50 +413,75 @@ static Outcome inspect(Session *s, Inspection phase, double *cue) {
 static bool verify(Session *s) {
     Link *link = s->link;
     if (!controllerMatches(s)) return false;
-    // As in the successful trace, wait for two quick open replies before
-    // the first post-cleanup version request.
+    // In the opt-in case, still collect version readings on closed replies.
+    // Full verification always requires normal open readings and timing.
+    bool normal = true;
     for (unsigned i = 0; i < 4; i++) {
         waitUntil(s, now(s) + 1.4);
-        if (controllerHinge(s) != HINGE_OPEN) return false;
+        HingeState state = controllerHinge(s);
+        if (state == HINGE_CLOSED) {
+            if (!s->closedHinge) {
+                say(link, "Controller reports closed during verification.\n");
+                return false;
+            }
+            normal = false;
+        } else if (state != HINGE_OPEN) return false;
         Reply hinge, version;
         double start = now(s);
-        if (query(s, AUDIO_HINGE, &hinge) != OK || hinge.data[0] != 1 ||
-            hinge.at - start > .090) return false;
+        if (query(s, AUDIO_HINGE, &hinge) != OK) return false;
+        if (hinge.data[0] != 1 || hinge.at - start > .090) {
+            if (!s->closedHinge) return false;
+            normal = false;
+        }
         if (i == 0) continue;
         waitUntil(s, hinge.at + .050);
         start = now(s);
-        if (query(s, AUDIO_VERSION, &version) != OK || !audioMatches(&version)) return false;
+        Result result = hinge.data[0] ? query(s, AUDIO_VERSION, &version)
+                                     : timedQuery(s, AUDIO_VERSION, hinge.at, 50, &version);
+        if (result != OK || !audioMatches(&version)) return false;
         printVersion(link, &version);
         if (version.data[24] != s->selection.current) {
             say(link, "Active slot changed from %02X to %02X.\n",
                     s->selection.current, version.data[24]);
             return false;
         }
-        if (version.data[25] != 0xff || version.at - start > .090) return false;
+        if (version.data[25] != 0xff) return false;
+        if (version.at - start > .090) {
+            if (!s->closedHinge) return false;
+            normal = false;
+        }
     }
-    return connected(s);
+    if (!connected(s)) return false;
+    if (!normal)
+        say(link, "Three %02X FF readings. The pending value reads as cleared, "
+                  "but the open hinge or timing checks failed.\n", s->selection.current);
+    return normal;
 }
 
-Outcome runSession(Link *link, bool repair) {
+Outcome runSession(Link *link, bool repair, bool closedHinge) {
     Session s = {.link=link, .next=0x20, .start=link->now(link->context),
-                 .readLimit=normalLimit, .retries=repair ? 0 : 2};
+                 .readLimit=normalLimit, .retries=repair || closedHinge ? 0 : 2,
+                 .closedHinge=closedHinge};
     double cue = 0;
+    if (closedHinge)
+        say(link, "Experimental hinge check. Both chips must report closed (00) while physically unfolded.\n");
     say(link, "Checking for one specific Solo Pro startup fault. This can take 75 seconds.\n");
     Outcome result = inspect(&s, repair ? BEFORE_APPROVAL : CHECK_ONLY, &cue);
     if (result != MATCH) return result;
 
-    bool exact = originalCase(s.selection);
+    bool exact = !closedHinge && originalCase(s.selection);
     if (exact) {
         say(link, "Matched the 01 AE case twice during startup.\n");
     } else {
         say(link, "Potential match. Read %02X %02X twice during startup.\n"
-                     "Experimental. Only 01 AE has a confirmed recovery.\n",
+                     "Experimental. Only 01 AE with the controller reporting open has a confirmed recovery.\n",
                 s.selection.current, s.selection.pending);
         if (s.selection.current == 0)
             say(link, "We have not verified whether slot 00 stays active across a restart.\n");
     }
     if (!repair) {
-        say(link, "If pairing fails with repeating taps, review the risks in README.md before --repair.\n");
+        say(link, "If pairing fails with repeating taps, review the risks in README.md before --repair%s.\n",
+                  closedHinge ? " --closed-hinge" : "");
         return exact ? MATCH : POSSIBLE;
     }
     say(link, "\nOnly continue for non-pairing Solo Pro headphones with repeating taps.\n"
@@ -457,7 +489,10 @@ Outcome runSession(Link *link, bool repair) {
           "One experimental USB request will change saved update and retry state.\n"
           "It may interrupt an update or leave the headphones unusable. There is no undo.\n"
           "Keep the cable connected until this tool finishes.\n");
-    if (!link->confirm(link->context, s.selection)) return CANCELED;
+    if (closedHinge)
+        say(link, "Both chips report closed. Only continue if both cups are physically unfolded "
+                  "and will stay that way. A hinge fault could still prevent pairing after cleanup.\n");
+    if (!link->confirm(link->context, s.selection, closedHinge)) return CANCELED;
 
     say(link, "Repeating the checks on the same device. Waiting for a fresh startup reply.\n");
     result = inspect(&s, AFTER_APPROVAL, &cue);

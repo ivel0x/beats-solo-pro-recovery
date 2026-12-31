@@ -28,8 +28,11 @@ RISK = ("Only proceed if pairing fails and the headphones tap repeatedly. "
         "leave the headphones unusable. There is no undo. "
         "Keep the cable connected until the result appears.")
 UNCERTAIN = ("Repair outcome uncertain. Do not repeat the repair. "
-             "Check pairing and audio. Use only read-only checks from here.")
+             "Unplug, fold for 10 seconds, reopen and test pairing and audio. "
+             "Use only read-only checks from here.")
 SLOT_ZERO_WARNING = "We have not verified whether slot 00 stays active across a restart."
+CLOSED_WARNING = ("Both chips report closed. Only continue if both cups are physically unfolded "
+                  "and will stay that way. A hinge fault could still prevent pairing after cleanup.")
 VERIFIED = ("USB checks passed. Unplug, fold for 10 seconds, reopen, "
             "then test Bluetooth pairing and audio.")
 VID, PID = 0x290B, 0x0800
@@ -91,7 +94,9 @@ def selection_text(selection):
     return f"{current:02X} {pending:02X}"
 
 
-def confirmation_phrase(selection):
+def confirmation_phrase(selection, closed_hinge=False):
+    if closed_hinge:
+        return f"CUPS OPEN CLEAR {selection_text(selection)}"
     current, pending = selection
     # Keep the existing slot 01 prompts. Slot 00 requires both bytes.
     return f"CLEAR {selection_text(selection)}" if current == 0 else f"CLEAR {pending:02X}"
@@ -269,6 +274,7 @@ class Session:
         self.report = None
         self.start = self.sent = self.now()
         self.retries = 0
+        self.closed_hinge = False
 
     def now(self):
         # On Windows before Python 3.13, monotonic() can tick in ~16 ms steps.
@@ -340,15 +346,12 @@ class Session:
             raise Stop("Could not verify controller 1.9.12.")
         self.log("Controller 1.9.12 verified.")
 
-    def require_open(self):
+    def controller_open(self):
         while True:
             self.check_same()
             data, _ = self.read("open")
-            if data == b"\x01":
-                return
-            if data == b"\x00":
-                raise HingeUnconfirmed(
-                    "Controller reports closed (00). Fully unfold both cups. If already open, run --diagnose.")
+            if data is not None:
+                return data == b"\x01"  # parse_reply accepts only 00 and 01.
             if not self.retries:
                 raise HingeUnconfirmed("Controller hinge timed out after 1.85 s. Hinge state unknown. Run --diagnose.")
             self.retries -= 1
@@ -515,9 +518,15 @@ class Session:
                 self.log("Still waiting for the audio chip...")
             self.clock.sleep(DELAYS[i % len(DELAYS)])
             try:
-                self.require_open()
+                opened = self.controller_open()
+                if self.closed_hinge:
+                    if opened:
+                        raise Stop("Controller reports open. Stop and use the regular check.")
+                elif not opened:
+                    raise HingeUnconfirmed(
+                        "Controller reports closed (00). Fully unfold both cups. If already open, run --diagnose.")
             except HingeUnconfirmed as exc:
-                if not check_only or final:
+                if self.closed_hinge or not check_only or final:
                     raise
                 self.log(str(exc))
                 self.measure_audio(expires, full=False)
@@ -525,6 +534,8 @@ class Session:
             self.clock.sleep(.38)
             start = self.now()
             hinge, at = self.read("hinge")
+            if self.closed_hinge and hinge != b"\x00":
+                raise Stop("The closed hinge option requires a closed (00) reply from both chips on every check.")
             if hinge is None:
                 fast = 0
                 continue
@@ -569,44 +580,65 @@ class Session:
 
     def verify(self):
         self.controller()
+        normal = True
         for index in range(4):
             self.clock.sleep(1.4)
-            self.require_open()
+            if not self.controller_open():
+                if not self.closed_hinge:
+                    raise Stop("Controller reports closed during verification.")
+                normal = False
             start = self.now()
             hinge, at = self.read("hinge")
-            if hinge != b"\x01" or at - start > .090:
+            if hinge is None:
                 return False
+            if hinge != b"\x01" or at - start > .090:
+                if not self.closed_hinge:
+                    return False
+                normal = False
             if index:
                 self.wait_until(at + .050)
                 start = self.now()
-                selection, at = self.version()
+                selection, at = self.version(cue=at if hinge == b"\x00" else None)
                 if selection is not None and selection[0] != self.selection[0]:
                     self.log(f"Active slot changed from {self.selection[0]:02X} to {selection[0]:02X}.")
                     return False
-                if selection != (self.selection[0], 0xFF) or at - start > .090:
+                if selection != (self.selection[0], 0xFF):
                     return False
+                if at - start > .090:
+                    if not self.closed_hinge:
+                        return False
+                    normal = False
         self.check_same()
-        return True
+        if not normal:
+            self.log(f"Three {self.selection[0]:02X} FF readings. The pending value reads as cleared, "
+                     "but the open hinge or timing checks failed.")
+        return normal
 
-    def run(self, confirm=None):
+    def run(self, confirm=None, *, closed_hinge=False):
         if self.attempted:
             raise Stop("This session already made an attempt.")
-        self.retries = 2 if confirm is None else 0
+        self.closed_hinge = closed_hinge
+        self.retries = 2 if confirm is None and not closed_hinge else 0
+        if closed_hinge:
+            self.log("Experimental hinge check. Both chips must report closed (00) while physically unfolded.")
         self.log("Checking for the startup fault. Keep both cups open.")
         self.clock.sleep(.38)
         if self.inspect(check_only=confirm is None) is None:
             return 0
-        exact = self.selection == OBSERVED_SELECTION
+        exact = self.selection == OBSERVED_SELECTION and not closed_hinge
         if exact:
             self.log("Matched the 01 AE case twice during startup.")
         else:
             self.log(f"Potential match. Read {selection_text(self.selection)} twice during startup.")
-            self.log("Experimental. Only 01 AE has a confirmed recovery.")
+            self.log("Experimental. Only 01 AE with the controller reporting open has a confirmed recovery.")
             if self.selection[0] == 0:
                 self.log(SLOT_ZERO_WARNING)
         if confirm is None:
             return MATCH if exact else POSSIBLE
-        if confirm(self.selection) != confirmation_phrase(self.selection):
+        if closed_hinge:
+            self.log(CLOSED_WARNING)
+        expected = confirmation_phrase(self.selection, closed_hinge)
+        if confirm(self.selection, closed_hinge=closed_hinge) != expected:
             self.log("Canceled.")
             return 5
         self.log("Rechecking the same headphones before any change...")
@@ -648,9 +680,9 @@ class Session:
         return 4
 
 
-def run(log, confirm=None, *, on_match=None, diagnose=False, report=None):
-    if diagnose and confirm is not None:
-        raise ValueError("Diagnostics cannot request a repair.")
+def run(log, confirm=None, *, on_match=None, diagnose=False, report=None, closed_hinge=False):
+    if diagnose and (confirm is not None or closed_hinge):
+        raise ValueError("Diagnostics cannot request a repair or use the closed hinge option.")
 
     def show(text):
         if report is not None:
@@ -662,7 +694,7 @@ def run(log, confirm=None, *, on_match=None, diagnose=False, report=None):
         with usb_device() as (device, same):
             session = Session(device, same, show)
             session.report = report
-            result = session.diagnose() if diagnose else session.run(confirm)
+            result = session.diagnose() if diagnose else session.run(confirm, closed_hinge=closed_hinge)
             if on_match and not diagnose and result in (MATCH, POSSIBLE):
                 on_match(session.selection)
     except (Stop, OSError, ValueError, KeyboardInterrupt, AttributeError) as exc:
@@ -686,15 +718,15 @@ def run(log, confirm=None, *, on_match=None, diagnose=False, report=None):
     return result
 
 
-def prompt(selection):
+def prompt(selection, *, closed_hinge=False):
     print(RISK)
     try:
-        if selection != OBSERVED_SELECTION:
-            answer = input(f"No verified recovery for {selection_text(selection)}. "
+        if closed_hinge or selection != OBSERVED_SELECTION:
+            answer = input(f"No verified recovery for {selection_text(selection)} with these hinge readings. "
                            "Type EXPERIMENTAL to continue, or Return to cancel > ")
             if answer != "EXPERIMENTAL":
                 return ""
-        return input(f"Type {confirmation_phrase(selection)} to proceed once, or Return to cancel > ")
+        return input(f"Type {confirmation_phrase(selection, closed_hinge)} to proceed once, or Return to cancel > ")
     except EOFError:
         return ""
 
@@ -716,15 +748,16 @@ def gui():
         print("Cannot open a window. Use --check in a terminal.")
         return 1
     root.title("Solo Pro recovery")
-    root.minsize(660, 510)
-    root.geometry("730x590")
+    root.minsize(660, 545)
+    root.geometry("730x625")
     root.configure(background="#eff4f5")
     root.columnconfigure(0, weight=1)
     root.rowconfigure(4, weight=1)
     messages = queue.Queue()
     busy = False
     uncertain = False
-    checked_selection = None
+    checked_match = None
+    closed_option = tk.BooleanVar(master=root, value=False)
     last_report = None
 
     def label(row, text, size=12, bold=False, bg="#eff4f5", fg="#163548"):
@@ -741,10 +774,20 @@ def gui():
     log = tk.Text(root, wrap="word", font=("Helvetica", 13), bg="#ffffff", fg="#193d4b",
                   padx=14, pady=12, height=9, width=58, state="disabled", relief="flat")
     log.grid(row=4, column=0, sticky="nsew", padx=24, pady=8)
+
+    def option_changed():
+        nonlocal checked_match
+        checked_match = None
+        repair.configure(state="disabled")
+        heading.configure(text="Check headphones again" if last_report else "Ready to check")
+
+    hinge_option = ttk.Checkbutton(root, variable=closed_option, command=option_changed,
+                                   text="Both cups are open but report closed (experimental)")
+    hinge_option.grid(row=5, column=0, sticky="w", padx=24, pady=(0, 8))
     progress = ttk.Progressbar(root, mode="indeterminate")
-    progress.grid(row=5, column=0, sticky="ew", padx=24, pady=(0, 8))
+    progress.grid(row=6, column=0, sticky="ew", padx=24, pady=(0, 8))
     bar = tk.Frame(root, bg="#eff4f5")
-    bar.grid(row=6, column=0, sticky="ew", padx=24, pady=(4, 20))
+    bar.grid(row=7, column=0, sticky="ew", padx=24, pady=(4, 20))
     check = ttk.Button(bar, text="Check headphones", command=lambda: start("check"))
     repair = ttk.Button(bar, text="Review repair…", state="disabled", command=lambda: start("repair"))
     diagnose = ttk.Button(bar, text="Diagnose USB", command=lambda: start("diagnose"))
@@ -771,19 +814,19 @@ def gui():
             except OSError:
                 show("Could not save the log. Choose a writable folder.")
 
-    def request_confirmation(selection):
+    def request_confirmation(selection, *, closed_hinge):
         answer = queue.Queue()
-        messages.put(("ask", (selection, answer)))
+        messages.put(("ask", (selection, closed_hinge, answer)))
         return answer.get()
 
-    def worker(mode):
+    def worker(mode, closed_hinge):
         report = Report(mode)
         change = mode == "repair"
         try:
             code = run(lambda text: messages.put(("log", text)),
                        request_confirmation if change else None,
-                       diagnose=mode == "diagnose", report=report,
-                       on_match=lambda selection: messages.put(("match", selection)))
+                       diagnose=mode == "diagnose", report=report, closed_hinge=closed_hinge,
+                       on_match=lambda selection: messages.put(("match", (selection, closed_hinge))))
         except Exception:
             note = UNCERTAIN if change else "Check interrupted. No repair requested."
             messages.put(("log", note))
@@ -796,41 +839,44 @@ def gui():
         if busy or (mode == "repair" and (uncertain or repair.instate(["disabled"]))):
             return
         busy = True
-        for button in (check, diagnose, save, repair):
+        closed_hinge = mode != "diagnose" and closed_option.get()
+        for button in (check, diagnose, save, repair, hinge_option):
             button.configure(state="disabled")
         heading.configure(text={"repair": "Checking before repair", "check": "Checking headphones",
                                 "diagnose": "Collecting USB readings"}[mode])
         progress.start(12)
-        threading.Thread(target=worker, args=(mode,)).start()
+        threading.Thread(target=worker, args=(mode, closed_hinge)).start()
 
     def process():
-        nonlocal busy, uncertain, checked_selection, last_report
+        nonlocal busy, uncertain, checked_match, last_report
         while not messages.empty():
             kind, value = messages.get()
             if kind == "log":
                 show(value)
             elif kind == "match":
-                checked_selection = value
+                checked_match = value
             elif kind == "ask":
-                selection, reply = value
+                selection, closed_hinge, reply = value
                 answer = None
                 try:
-                    if selection != checked_selection:
-                        show("The firmware selection changed since the window's check. Stopping.")
+                    if (selection, closed_hinge) != checked_match:
+                        show("The selection or hinge option changed since the window's check. Stopping.")
                         continue
-                    if selection != OBSERVED_SELECTION:
-                        warning = (f"No verified recovery for {selection_text(selection)}. "
-                                   "Our only confirmed case was 01 AE.")
+                    if closed_hinge or selection != OBSERVED_SELECTION:
+                        warning = (f"Selection {selection_text(selection)}. Our only confirmed recovery "
+                                   "was 01 AE with the controller reporting open.")
+                        if closed_hinge:
+                            warning += "\n\n" + textwrap.fill(CLOSED_WARNING, 58)
                         if selection[0] == 0:
                             warning += f"\n\n{SLOT_ZERO_WARNING}"
                         if not messagebox.askokcancel(
-                                "Untested firmware selection",
+                                "Experimental repair",
                                 warning + "\n\nContinue to experimental repair confirmation?",
                                 icon="warning", default="cancel", parent=root):
                             continue
                     answer = simpledialog.askstring("One experimental attempt",
                         NOTICE + "\n\n" + textwrap.fill(RISK, 58) +
-                        f"\n\nType {confirmation_phrase(selection)} to confirm.", parent=root)
+                        f"\n\nType {confirmation_phrase(selection, closed_hinge)} to confirm.", parent=root)
                 finally:
                     reply.put(answer)
             else:
@@ -839,12 +885,16 @@ def gui():
                 progress.stop()
                 done = "Diagnostics complete" if mode == "diagnose" else "Checks complete"
                 stopped = "Inconclusive readings" if mode == "diagnose" else "Check stopped"
+                possible = "Potential match"
+                if value == POSSIBLE and checked_match:
+                    possible += " · " + selection_text(checked_match[0])
                 heading.configure(text={0: done, 1: "Device unavailable",
                                         MATCH: "Exact match · 01 AE", 3: stopped,
                                         4: "Outcome uncertain", 5: "Canceled",
-                                        POSSIBLE: "Potential match · experimental"}[value])
+                                        POSSIBLE: possible}[value])
                 check.configure(state="normal")
                 diagnose.configure(state="normal")
+                hinge_option.configure(state="normal")
                 save.configure(state="normal")
                 show("Save log… exports this run for a GitHub issue. Nothing is uploaded.")
                 if value == 4:
@@ -885,10 +935,14 @@ def main(argv=None):
     mode.add_argument("--gui", action="store_true", help="open the optional Tkinter window")
     mode.add_argument("--repair", action="store_true",
                       help="confirm the selection and attempt one cleanup. "
-                           "All matches except 01 AE require an extra experimental opt-in")
+                           "Only the original open 01 AE case skips the extra experimental prompt")
+    parser.add_argument("--closed-hinge", action="store_true",
+                        help="experimental check or repair when both cups are open but both chips report closed")
     parser.add_argument("--log", action="store_true",
                         help="save a new solo-pro-*.txt log in the current folder")
     args = parser.parse_args(argv)
+    if args.closed_hinge and (args.diagnose or args.gui):
+        parser.error("Use --closed-hinge with --check or --repair. In the window use the checkbox.")
     if args.gui:
         if args.log:
             parser.error("Use Save log in the window.")
@@ -904,7 +958,7 @@ def main(argv=None):
             report.lines.extend([note, "exit=5"])
     else:
         code = run(lambda line: print(line, flush=True), prompt if args.repair else None,
-                   diagnose=args.diagnose, report=report)
+                   diagnose=args.diagnose, report=report, closed_hinge=args.closed_hinge)
     if report is not None:
         try:
             name = report.save()

@@ -42,13 +42,13 @@ typedef struct {
     double (*now)(void *);
     void (*waitUntil)(void *, double);
     bool (*connected)(void *);
-    bool (*confirm)(void *, Selection selection);
+    bool (*confirm)(void *, Selection selection, bool closedHinge);
     Result (*exchange)(void *, Request, uint8_t, double cue, double timeout, Reply *);
     FILE *report;       // Optional in-memory trace. No device identifiers or user input.
 } Link;
 
 void say(Link *link, const char *format, ...) __attribute__((format(printf, 2, 3)));
-Outcome runSession(Link *link, bool repair);
+Outcome runSession(Link *link, bool repair, bool closedHinge);
 Outcome runDiagnostics(Link *link);
-bool confirmSelection(FILE *in, FILE *out, Selection selection);
+bool confirmSelection(FILE *in, FILE *out, Selection selection, bool closedHinge);
 #endif

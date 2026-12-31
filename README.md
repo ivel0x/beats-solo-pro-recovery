@@ -12,7 +12,7 @@ On that pair, clearing a stuck firmware update state brought Bluetooth back in a
 > [!WARNING]
 > Both versions are experimental. A write could interrupt an update or leave the headphones unusable. There is no undo function. **Do not try either repair on working headphones.**
 
-If a check stops or the hinge reading looks wrong, [run the read-only timing test and save a log](#usb-diagnostics-and-github-issues).
+If a check stops or the hinge reading looks wrong, [run the read-only timing test and save a log](#usb-diagnostics-and-github-issues). If both chips consistently report closed while the cups are fully unfolded, see [When open cups report closed](#when-open-cups-report-closed).
 
 ## Native macOS utility
 
@@ -38,7 +38,7 @@ The launcher compiles the source locally. It needs no administrator privileges, 
 | `Matched the 01 AE case twice during startup.` | This matches the one confirmed case. Consider repair only if the headphones also fail to pair and make repeating taps. |
 | `Potential match` | The same active slot and unexpected pending value appeared twice, for example `00 92`. We have no confirmed recovery for that combination. Review the extra risks below. |
 | `No firmware selection pending.` | Leave the update state alone. A different issue may still prevent pairing. |
-| `Controller reports closed (00)` | Keep both cups unfolded. Let the read-only check finish collecting audio data, then use `--diagnose` for a longer log. Repair stays blocked. |
+| `Controller reports closed (00)` | Keep both cups unfolded. Let the read-only check finish collecting audio data, then use `--diagnose` for a longer log. The standard repair stays blocked. |
 | `Controller hinge timed out` | The hinge state is unknown. The check retries this read and can still collect audio data. Use `--diagnose` to look for delayed replies. |
 | Changing selections, an unsupported build or a different update status | Stop. The readings do not meet the checks for this procedure. |
 | Inconclusive or no supported USB interface | Check the model, use a data cable, connect directly to the Mac and unfold both cups. You can repeat the read-only check. |
@@ -78,6 +78,19 @@ uv run --no-build --python 3.12 --script solo_pro.py --check
 
 Use `--gui` instead of `--check` for the window. This uses the prebuilt `hidapi` package. [Setup with standard Python, including Windows commands and limitations](docs/python.md).
 
+## When open cups report closed
+
+**Experimental, off by default, no confirmed recovery with this hinge reading.** One [Windows report](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1#issuecomment-8240240586) showed both chips returning `00`, a stable `01 0C` selection and matching update status. A real hinge fault could still prevent pairing after cleanup. The tool cannot tell if the cups are physically open.
+
+Consider this option only if both cups are **fully unfolded**, the headphones flash white, tap repeatedly and cannot pair, and both chips consistently report closed in the diagnostic log. Stop if any update is running. **The write could leave the headphones unusable.**
+
+- **Python window** — Tick **Both cups are open but report closed (experimental)** and click **Check headphones**. This is read-only. If it finds a potential match, read the [Windows instructions](docs/python.md#when-open-cups-report-closed) before choosing **Review repair…**.
+- **Terminal** — Add `--closed-hinge` to the read-only command, for example `sh ./solo-pro --check --closed-hinge` on macOS. If it reports a potential match and you accept the risks, replace `--check` with `--repair` and keep `--closed-hinge`. Add `--log` to save the report.
+
+The option only changes which hinge readings qualify. Both chips must explicitly report `00` on each pre-repair check. The tool still reads both selection bytes, applies the usual limits and rechecks them after confirmation. All cases in this mode require experimental consent, even `01 AE`. The terminal asks for `EXPERIMENTAL` first. Both interfaces then ask for the phrase matching your readings, for example `CUPS OPEN CLEAR 01 0C`.
+
+After one attempt, keep the cable connected until the result appears. If the hinges still report closed, three `01 FF` replies on slot `01` indicate that the pending value reads as cleared. The tool still reports an uncertain outcome. **Do not repeat the repair.** Save the log, unplug, fold for 10 seconds, reopen and test Bluetooth and audio.
+
 ## USB diagnostics and GitHub issues
 
 Keep both cups unfolded and still. Close other USB tools. Allow about 90 seconds. Choose the command for the version you already installed, or use **Diagnose USB** in the Python window.
@@ -91,7 +104,7 @@ Keep both cups unfolded and still. Close other USB tools. Allow about 90 seconds
 
 **USB report v2** records the controller and audio chip's hinge readings separately, including timeouts. Even when the controller reports closed, the test asks the audio chip for its version and current/pending selections. After confirming build 4A394, it also reads the update status in a separate round. A silent chip may leave some fields unavailable.
 
-The test waits up to five seconds per read and flags controller replies beyond the normal 1.85-second limit. If the controller never reports open, the test still saves the readings and reports that repair is blocked. A closed reading from both chips can be normal when the cups are folded. **Diagnostic results cannot authorize a repair.** [How to interpret the readings](docs/technical-notes.md#reading-a-usb-log)
+The test waits up to five seconds per read and flags controller replies beyond the normal 1.85-second limit. If the controller never reports open, the test still saves the readings and reports that standard repair is blocked. A closed reading from both chips can be normal when the cups are folded. **Diagnostic results cannot authorize a repair.** [How to interpret the readings](docs/technical-notes.md#reading-a-usb-log)
 
 **To share a log**
 
