@@ -6,8 +6,10 @@
 #include <time.h>
 #include <unistd.h>
 #include "solo.h"
+#import "history.h"
 
 typedef struct {
+    Journal *journal;
     IOHIDDeviceRef device;
     uint64_t original;
     uint8_t input[REPORT_SIZE];
@@ -107,6 +109,7 @@ static Result exchange(void *context, Request req, uint8_t seq, double cue, doub
         return LATE;
     if (req == CLEAR_PENDING) {
         u->attempted = true;
+        u->journal->attempted = true;
         u->permission = false;
     }
     u->listening = true;
@@ -127,6 +130,10 @@ static bool confirm(void *context, Selection selection, bool closedHinge) {
     USB *u = context;
     if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return false;
     if (!confirmSelection(stdin, stdout, selection, closedHinge)) return false;
+    if (!persistReport(u->journal, reportData(u->journal, "armed"))) {
+        puts("Cannot save the repair record. Check free space and folder permissions.");
+        return false;
+    }
     u->permission = true;
     return true;
 }
@@ -141,8 +148,8 @@ static int sessionLock(void) {
 
 typedef enum { CHECK, REPAIR, DIAGNOSE } Mode;
 
-static int runUSB(Link *link, Mode mode, bool closedHinge) {
-    USB usb = {.device = findSolo()};
+static int runUSB(Link *link, Mode mode, bool closedHinge, Journal *journal) {
+    USB usb = {.device = findSolo(), .journal = journal};
     if (!usb.device) {
         say(link, "Expected exactly one supported Solo Pro USB interface. Check your data cable and model.\n");
         return UNAVAILABLE;
@@ -170,19 +177,12 @@ static int runUSB(Link *link, Mode mode, bool closedHinge) {
     return outcome;
 }
 
-static int runMode(Link *link, Mode mode, bool closedHinge) {
+static int runMode(Link *link, Mode mode, bool closedHinge, Journal *journal) {
     if (mode == REPAIR && (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))) {
         say(link, "Repair requires an interactive terminal. No settings change sent.\n");
         return CANCELED;
     }
-    int lock = sessionLock();
-    if (lock < 0) {
-        say(link, "Could not take the session lock. Close other copies of this tool.\n");
-        return UNAVAILABLE;
-    }
-    int result = runUSB(link, mode, closedHinge);
-    close(lock);
-    return result;
+    return runUSB(link, mode, closedHinge, journal);
 }
 
 static void saveReport(const char *data, size_t length) {
@@ -209,10 +209,9 @@ static int usage(int code) {
     puts("Usage: ./solo-pro [--check | --diagnose | --repair] [--closed-hinge] [--log]\n"
          "  --check     Read-only check (default)\n"
          "  --diagnose  Read-only USB diagnostics and local GitHub issue log\n"
-         "  --repair    Confirm the selection, then try one update cleanup\n"
-         "              Only the original open 01 AE case skips the extra experimental prompt.\n"
+         "  --repair    Review the readings and confirm one experimental cleanup\n"
          "  --closed-hinge  Experimental check or repair when both cups are open but both chips report closed\n"
-         "  --log       Save a new solo-pro-*.txt log in the current folder\n"
+         "  --log       Also save a report in the current folder. All runs save locally.\n"
          "Beats Solo Pro A1881 only. Review README.md before any change.");
     return code;
 }
@@ -233,31 +232,43 @@ int main(int argc, char **argv) {
             selected = true;
         }
         if (mode == DIAGNOSE && closedHinge) return usage(USAGE);
+        // Hold this through the last save. A window must never read a live
+        // repair marker as an interrupted attempt and suggest unplugging.
+        int lock = sessionLock();
+        if (lock < 0) {
+            puts("Cannot take the session lock. Keep the headphones connected if another copy "
+                 "is running. Wait for it to finish and close it before starting this tool.");
+            return UNAVAILABLE;
+        }
         Link link = {.out=stdout, .now=seconds, .waitUntil=waitUntil, .connected=connected,
                      .confirm=mode == REPAIR ? confirm : NULL, .exchange=exchange};
-        char *data = NULL;
-        size_t length = 0;
-        if (save || mode == DIAGNOSE) {
-            link.report = open_memstream(&data, &length);
-            if (!link.report) {
-                puts("Could not prepare the log. No settings change sent.");
-                return UNAVAILABLE;
-            }
-            NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
-            fprintf(link.report, "Solo Pro A1881 | USB report v2\n"
-                    "mode=%s platform=macOS %ld.%ld native IOKit\n"
-                    "Times are relative to session start. Durations are host round trips.\n",
-                    mode == DIAGNOSE ? "diagnose" : mode == REPAIR ? "repair" : "check",
-                    (long)os.majorVersion, (long)os.minorVersion);
+        NSString *folder = reportDirectory();
+        if (mode == REPAIR && priorAttempt(folder))
+            puts("A previous attempt is on file. Do not repeat the repair on that pair.");
+        Journal journal = {0};
+        bool started = beginJournal(&journal, folder, mode == DIAGNOSE ? "diagnose" :
+                                    mode == REPAIR ? "repair" : "check");
+        link.report = journal.stream;
+        int result;
+        if (!started && mode == REPAIR) {
+            say(&link, "Cannot save a local report. No settings change sent.\n");
+            result = UNAVAILABLE;
+        } else {
+            result = runMode(&link, mode, closedHinge, &journal);
         }
-        int result = runMode(&link, mode, closedHinge);
-        if (link.report) {
-            fprintf(link.report, "exit=%d\n", result);
-            bool failed = ferror(link.report);
-            if (fclose(link.report) || failed || !data) puts("Could not finish the USB log.");
-            else saveReport(data, length);
-            free(data);
+        if (link.report) fprintf(link.report, "exit=%d\n", result);
+        const char *state = !journal.attempted ? "no_write" : result == SUCCESS ? "verified" : "uncertain";
+        NSData *data = reportData(&journal, state);
+        if (persistReport(&journal, data)) {
+            printf("Local report saved at ~/Library/Application Support/Solo Pro Recovery/Reports/%s\n",
+                   [NSString stringWithUTF8String:journal.path].lastPathComponent.UTF8String);
+        } else {
+            puts("Could not save the complete local report. Copy it before closing.");
+            if (data) fwrite(data.bytes, 1, data.length, stdout);
         }
+        if (data && (save || mode == DIAGNOSE)) saveReport(data.bytes, data.length);
+        closeJournal(&journal);
+        close(lock);
         return result;
     }
 }

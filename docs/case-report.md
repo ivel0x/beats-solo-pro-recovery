@@ -29,6 +29,8 @@ The Bluetooth name was garbled when the headphones reappeared. The firmware keep
 
 ## Would this work for another pair?
 
-The [macOS utility](../README.md) starts with a read-only diagnosis. We have one confirmed recovery for `01 AE`, using the original one-use native macOS implementation. Another [Solo Pro owner reported `00 92`](https://github.com/theProject/operation-solo/issues/1#issuecomment-8130007958) on the same builds. The tools treat that combination and all other eligible readings outside `01 AE` as a **potential match** and require extra consent. Recovery with active slot `00` remains unverified. The [Python repair](python.md) remains unverified on headphones.
+The original Mac program produced the one confirmed end-to-end recovery, with `01 AE`. The [current tools](../README.md) check for the same pattern before asking for permission. The physical repair predates both implementations.
 
-For the specific timings, limits and refusal conditions, see the [technical notes](technical-notes.md).
+A [Windows owner reported `01 0C`](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1#issuecomment-8240240586) with both chips reporting closed. After trying an earlier version, [the flashing stopped and the headset stayed on](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1#issuecomment-8241290718). The [final log was lost](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1#issuecomment-8242998106). We cannot verify the USB change, pairing, audio, or reconnection after folding in this case. A hinge problem could remain.
+
+[Another owner reported `00 92`](https://github.com/theProject/operation-solo/issues/1#issuecomment-8130007958) on the same builds. Recovery with active slot `00` remains unverified. The guided window only diagnoses this configuration. See the [technical notes](technical-notes.md) for the timing, limits and refusal conditions.

@@ -2,7 +2,7 @@
 
 This is a record of one repair on an A1881 and an interpretation of its matching 4A394 audio firmware. It is an unofficial procedure. The original repair ran on native macOS code. The public Mac tool uses the same cleanup report as the one-use program. It adds a second matching version read, interactive approval and another full check before the write.
 
-The separate [Python script](python.md) is a convenience port. **Its repair remains unverified on headphones.** We compared its generated reports offline. The physical timings in this document all come from the original Mac investigation.
+The [Python window and CLI](python.md) use the same fixed request. Both current implementations have been exercised with simulated devices. The [Windows follow-up](case-report.md#would-this-work-for-another-pair) describes a partial result with an earlier tool. The timing measurements from the successful repair come from the original Mac investigation.
 
 ## Identification
 
@@ -38,12 +38,12 @@ The one confirmed repair involved `01 AE`. We reviewed the following paths in th
 | `0x90F5E`, `0x10328` | One path falls back to the current selection for bytes above `01`. The selector rejects every target above `01`. |
 | `0x94D60`, `0x9695A` | The version and diagnostic paths read the saved byte. |
 
-We found no separate meaning for values in `02`–`FE` in the paths reviewed. Static inspection cannot rule out other uses. Only `01 AE` has a confirmed hardware result. All other eligible pairs, including `00 AE`, require an additional experimental opt-in. The tools never offer cleanup for pending `00`, `01` or `FF`.
+We found no separate meaning for values in `02`–`FE` in the paths reviewed. Static inspection cannot rule out other uses. Only `01 AE` with the controller reporting open has a confirmed end-to-end recovery. All other eligible readings are potential matches. The window limits repair to slot `01`. Terminal tools retain both slots with an extra warning for `00`. Neither tool offers cleanup for pending `00`, `01` or `FF`.
 
 ## Timing and outcome
 
 1. Check for a matching startup pattern. The first check requires two timed version readings in separate windows and the update status. If the audio side is already responsive, an ordinary version read can rule out this fault.
-2. Remember the first eligible pair and require the second read to match. For a potential match, first require `EXPERIMENTAL` in the terminal or an extra confirmation in the Python window. Require the exact phrase shown for the pair. Slot `00` requires both bytes in the phrase, for example `CLEAR 00 92`. After approval, repeat the controller check, timed version read and update status read on the same open handle. Stop if either byte changes.
+2. Require two matching selections. In the window a matching read-only check enables a separate review on slot `01`. Review repeats the assessment and compares both bytes and the hinge condition with that check. Consent requires ticking the risk acknowledgment and choosing **Attempt repair once**. Both terminals ask for `repair`, case-insensitive. Persist an interruption warning before final sampling. Repeat the controller check, timed version read and update status read on the same open handle. Stop if either byte changes.
 3. After the status read, wait up to 20 seconds for another suitable zero within the overall sampling budget. Aim for a 50 ms delay from that reply. Refuse the write outside 46–81 ms. The tolerance is a precaution around the observed timing. The actual timing margin is unknown.
 4. Send the fixed update cleanup report at most once per attempt. Neither the approval text nor the observed bytes go into the request. The USB request carries no expected old value, so it cannot check for a change between the last read and the write. Check for a matching acknowledgment. Even if the reply is missing, give the device time and attempt read-only verification. There is no automatic retry.
 5. Check the controller and require four quick open-state replies and three consecutive quick version responses with the original active slot and pending `FF`. A change from `00 92` to `00 FF` meets this version check. A change to `01 FF` leaves the outcome uncertain. USB verification cannot confirm sound, Bluetooth or persistence after power cycling. Test those after unplugging and folding.
@@ -54,13 +54,13 @@ In an earlier comparison on the faulty pair, 6 of 6 version requests sent about 
 
 The [Windows diagnostic report](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1#issuecomment-8240240586) contained 12 closed readings from each chip, eight identical `01 0C` replies and three matching status replies. All three version reads targeting 50 ms succeeded. This is evidence of a consistent pending selection. It does not establish the cause of the hinge readings or prove that cleanup will work.
 
-The GUI checkbox and `--closed-hinge` select a separate hinge requirement for a check or repair. They are off by default. Each usable round requires an explicit `00` from each chip. An open reply, invalid response, different build, changed selection or mismatched update status stops this path. The checkbox never overrides either selection byte. Switching it invalidates the previous GUI check.
+When a regular check repeatedly observes closed replies from both chips, the window can ask whether both cups are actually unfolded. **Yes, check again** starts a separate read-only check. The equivalent terminal option is `--closed-hinge`. Each usable round requires an explicit `00` from each chip. An open reply, invalid response, different build, changed selection or mismatched update status stops this path. A diagnostic run can never authorize a change.
 
 In a [follow-up Windows check](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1#issuecomment-8240749385) the audio hinge timed out on the fourth round. The tool now skips rounds with a timeout on either hinge, the audio version or the read-only update status. Each new round starts with a fresh controller hinge request. Earlier validated version readings still count and the selection must stay consistent. A timeout supplies no hinge value, timing cue or update status.
 
 Sampling is bounded by 26 rounds or 75 seconds per check, whichever comes first. After approval the tool requires a fresh version and matching status. Only a validated status reply starts the final 20-second window for a fresh pair of hinge readings. A missed read cannot extend either deadline. The cleanup request is never retried.
 
-All matches in this mode are experimental. Approval requires the extra consent step and `CUPS OPEN CLEAR` followed by both observed bytes, including the active slot. The same device must pass the fresh version, status and timing checks before the single fixed request. The tool only reads the hinge state. The cleanup packet contains no user-supplied value.
+All matches in this mode are experimental. The warning describes the possibility of a remaining hinge fault. The same device must pass fresh version, status and timing checks before the single fixed request. The tool only reads the hinge state. The cleanup packet contains no user-supplied value.
 
 During verification this mode can collect the three version readings even if either hinge still reports closed or replies are slow. Three readings of the same active slot with pending `FF` are reported separately. Complete USB verification still requires the acknowledgment, open hinges, expected firmware and normal reply times. A partial result returns 4 and must never prompt another attempt.
 
@@ -81,7 +81,7 @@ The report uses elapsed time from the start of the session. Each request has a s
 
 **Timing test.** After verifying controller 1.9.12, `--diagnose` starts up to 12 rounds within 75 seconds. Each read gets up to five seconds. If no controller reading confirms open, the log still includes the audio observations and the command returns 3.
 
-**Observation rounds in USB report v2.** Both read-only paths record the controller and audio hinge states separately. A controller `00` or timeout no longer prevents the audio query. Each round tries one audio version or update status request. The first valid 4A394 response allows a status read in the next round. The tool then interleaves status reads with version reads so they do not compete for the same startup interval.
+**Observation rounds.** Both read-only paths record the controller and audio hinge states separately. A controller `00` or timeout still allows an audio query. Each round tries one audio version or update status request. The first valid 4A394 response allows a status read in the next round. The tool then interleaves status reads with version reads so they do not compete for the same startup interval.
 
 - After an audio `00`, the timing test cycles version reads across 50, 25 and 100 ms targets. The short check and timed status reads use 50 ms.
 - After an audio `01` or timeout, the tool tries a direct read. These replies count toward the totals and stay separate from the timing comparison.
@@ -89,7 +89,21 @@ The report uses elapsed time from the start of the session. Each request has a s
 
 **Repair remains separate.** The standard repair path stops on a missed controller hinge reading. It requires open controller readings before offering confirmation, during the fresh checks before cleanup and during verification. The [closed hinge option](#closed-hinge-option) requires its own checks. No diagnostic results carry into repair mode.
 
-**Saving reports.** The tool collects the report in memory and writes it after USB work finishes. Each save creates a new text file. The last line records the exit code. A terminal save failure prints the report for copying and preserves the original result.
+**Saving reports.** USB report v3 starts in the [local reports folder](python.md#where-reports-are-saved). Each run has its own file. The tools replace it at checkpoints, leaving disk access outside the final timing window. Diagnosis can continue if storage fails. A repair requires a saved starting record and a persisted warning before the final checks.
+
+| Saved state | Meaning |
+| --- | --- |
+| `checking` | A check started. The tool has not armed a write. |
+| `no_write` | This run finished without attempting a settings change. |
+| `armed` | Final sampling may have started. A change is possible even if the program stopped before recording a reply. |
+| `uncertain` | The request may have gone through. Acknowledgment or full verification is missing. |
+| `verified` | The acknowledgment and USB verification passed. Bluetooth still needs testing. |
+
+The last three states mean **do not repeat the repair**. A read-only follow-up creates a separate report and never resumes an interrupted attempt. The window holds the session lock from loading reports until it closes. Each CLI holds it through the final report save. This prevents an active attempt from looking like an interrupted one to a second copy.
+
+Local history can miss attempts from older versions or other computers, and reports omit headset identifiers. Confirm that this pair has never had a USB repair attempt before approving one. If the final save fails, the previous warning may be the last state on disk. Review the on-screen result as well.
+
+Completed reports include an exit code. Optional owner answers about pairing, playback, reconnection and taps are independent of the USB result. A skipped answer stays **Not tested**.
 
 ## How we interpreted the cause
 

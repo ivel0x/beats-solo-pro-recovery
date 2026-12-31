@@ -1,17 +1,35 @@
-"""Offline tests for the optional port. The window test skips if Tk is unavailable."""
+"""Offline tests. The window tests skip if Tk or a display is unavailable."""
+import csv
+import gc
 import io
+import signal
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import solo_pro as app
+
+actual_lock_path = app.session_lock_path
+
+
+def setUpModule():
+    # Never use the operator's report history in offline tests.
+    directory = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(directory.cleanup)
+    location = patch.object(app, "reports_folder", return_value=Path(directory.name))
+    location.start()
+    unittest.addModuleCleanup(location.stop)
+    lock_path = patch.object(app, "session_lock_path", return_value=Path(directory.name) / "test.lock")
+    lock_path.start()
+    unittest.addModuleCleanup(lock_path.stop)
 
 
 def crc(data):
@@ -20,6 +38,20 @@ def crc(data):
     while remainder.bit_length() > 32:
         remainder ^= 0x104C11DB7 << (remainder.bit_length() - 33)
     return (remainder ^ 0xFFFFFFFF).to_bytes(4, "little")
+
+
+def shared_cases():
+    with Path(__file__).with_name("cases.tsv").open(encoding="ascii") as file:
+        return {row["case"]: row for row in csv.DictReader(file, delimiter="\t")}
+
+
+def example(name, row):
+    faults = {"original": "", "windows": "both stay closed", "intermittent": "intermittent",
+              "other": "", "slot-zero": "", "healthy": "healthy", "unsupported": "firmware",
+              "expired": "expired", "changed": "late change", "lost-ack": "missing ack",
+              "disconnect": "disconnected"}
+    return SimulatedHeadset(faults[name], pending=int(row["pending"], 16),
+                            current=int(row["active"], 16), reports_closed=bool(int(row["closed"])))
 
 
 def response(command, seq, payload, status=0):
@@ -47,6 +79,9 @@ class SimulatedHeadset:
         self.cue = None
         self.events = []
         self.session = app.Session(self, self.check_same, self.events.append, self)
+        # Standalone protocol tests don't need disk I/O. Tests via app.run
+        # exercise the real report checkpoints in a temporary directory.
+        self.session.report = SimpleNamespace(lines=[], checkpoint=lambda state: True)
 
     def perf_counter(self):
         return self.time
@@ -75,11 +110,7 @@ class SimulatedHeadset:
             raise AssertionError("Approval for the wrong value")
         self.confirmed = True
         self.sleep(45)
-        if self.fault == "cancel":
-            return "cancel"
-        if closed_hinge:
-            return f"CUPS OPEN CLEAR {self.current:02X} {self.pending:02X}"
-        return f"CLEAR 00 {self.pending:02X}" if self.current == 0 else f"CLEAR {self.pending:02X}"
+        return self.fault != "cancel"
 
     def write(self, tx):
         if len(tx) != 64 or tx[:3] != bytes.fromhex("02 FF B2"):
@@ -268,7 +299,6 @@ class Transport(unittest.TestCase):
         device.get_report_descriptor.return_value = bytes.fromhex("85 02 75 08 95 3F 81 02 91 02")
         device.set_nonblocking.return_value = -1
         with patch.object(app, "load_hid", return_value=hid), \
-             patch.object(app, "session_lock", nullcontext), \
              patch.object(app, "find_headset", return_value=b"usb"):
             with self.assertRaisesRegex(app.Stop, "queued"):
                 with app.usb_device():
@@ -276,6 +306,11 @@ class Transport(unittest.TestCase):
         device.set_nonblocking.assert_called_once_with(1)
         device.write.assert_not_called()
         device.close.assert_called_once()
+
+    def test_lock_path_is_independent_of_custom_temp_folder(self):
+        original = actual_lock_path()
+        with tempfile.TemporaryDirectory() as other, patch.object(tempfile, "tempdir", other):
+            self.assertEqual(actual_lock_path(), original)
 
     def test_stray_reports(self):
         unit = SimulatedHeadset()
@@ -330,6 +365,13 @@ class Sessions(unittest.TestCase):
             unit = SimulatedHeadset(fault)
             self.assertEqual(unit.session.run(), outcome)
             self.assertFalse(unit.writes)
+
+    def test_no_repair_without_journal(self):
+        unit = SimulatedHeadset()
+        unit.session.report = None
+        with self.assertRaisesRegex(app.Stop, "repair record"):
+            unit.session.run(unit.confirm)
+        self.assertEqual(unit.writes, [])
 
     def test_confirmed(self):
         unit = SimulatedHeadset()
@@ -662,60 +704,153 @@ class Diagnostics(unittest.TestCase):
                  patch.object(app, "usb_device", side_effect=OSError("private-device-path")), \
                  patch.object(app.Report, "save", side_effect=PermissionError()):
                 self.assertEqual(app.main(args), 1)
-                self.assertEqual(captured.getvalue().count("USB report v2"), count)
+                self.assertEqual(captured.getvalue().count(app.REPORT_HEADER), count)
                 self.assertNotIn("private-device-path", captured.getvalue())
+
+
+class ReportHistory(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        location = patch.object(app, "reports_folder", return_value=self.folder)
+        location.start()
+        self.addCleanup(location.stop)
+
+    def run_unit(self, unit, report, repair=True, closed=False):
+        session_type = app.Session
+        with patch.object(app, "usb_device", return_value=nullcontext((unit, unit.check_same))), \
+             patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)):
+            return app.run(unit.events.append, unit.confirm if repair else None, report=report,
+                           closed_hinge=closed)
+
+    def test_cases_shared_with_native(self):
+        cases = shared_cases()
+        self.assertIn("windows", cases)
+        for name, row in cases.items():
+            for mode in ("check", "repair"):
+                with self.subTest(case=name, mode=mode):
+                    unit = example(name, row)
+                    report = app.Report(mode)
+                    result = self.run_unit(unit, report, mode == "repair", bool(int(row["closed"])))
+                    self.assertEqual(result, int(row[mode + "_exit"]))
+                    writes = int(row["writes"]) if mode == "repair" else 0
+                    self.assertEqual(unit.writes, [app.CLEAR_REPORT] * writes)
+                    self.assertEqual(report.attempted, bool(writes))
+
+    def test_saved_attempt_and_owner_answers(self):
+        report = app.Report("repair")
+        unit = SimulatedHeadset()
+        self.assertEqual(self.run_unit(unit, report), 0)
+        self.assertTrue(report.saved)
+        saved, = app.report_history()
+        self.assertEqual(saved.state, "verified")
+        self.assertEqual(saved.text(), report.text())
+        self.assertIn(f"version={app.VERSION}", saved.text())
+        self.assertNotIn(str(self.folder), saved.text())
+        self.assertNotIn("REPAIR", saved.text())
+        self.assertTrue(saved.attempted)
+        self.assertEqual(saved.outcomes, ["Not tested"] * 4)
+        saved.outcomes = ["Yes", "Yes", "No", "Not tested"]
+        self.assertTrue(saved.checkpoint(saved.state))
+        self.assertEqual(next(app.report_history()).outcomes, saved.outcomes)
+        self.assertEqual(unit.writes, [app.CLEAR_REPORT])
+
+    def test_no_storage_read_only_still_works(self):
+        for repair in (False, True):
+            unit = SimulatedHeadset()
+            report = app.Report("repair" if repair else "check")
+            with patch.object(app, "private_write", side_effect=PermissionError):
+                self.assertEqual(self.run_unit(unit, report, repair), 1 if repair else app.MATCH)
+            self.assertFalse(report.saved)
+            self.assertFalse(unit.writes)
+            self.assertFalse(unit.confirmed)
+
+    def test_marker_failure_blocks_cleanup(self):
+        original = app.private_write
+        def full(path, text):
+            if "state=armed" in text:
+                raise OSError("full")
+            original(path, text)
+        unit = SimulatedHeadset()
+        with patch.object(app, "private_write", side_effect=full):
+            self.assertEqual(self.run_unit(unit, app.Report("repair")), 3)
+        self.assertTrue(unit.confirmed)
+        self.assertFalse(unit.writes)
+        self.assertEqual(next(app.report_history()).state, "no_write")
+
+    def test_interrupted_and_canceled(self):
+        class Interrupted(SimulatedHeadset):
+            def write(self, packet):
+                if packet == app.CLEAR_REPORT:
+                    raise SystemExit(99)
+                return super().write(packet)
+        with self.assertRaises(SystemExit):
+            self.run_unit(Interrupted(), app.Report("repair"))
+        saved, = app.report_history()
+        self.assertEqual(saved.state, "armed")
+        self.assertIn(app.INTERRUPTED, saved.text())
+        for fault in ("cancel", "late", "swap", "changed current"):
+            report = app.Report("repair")
+            unit = SimulatedHeadset(fault)
+            self.assertIn(self.run_unit(unit, report), (3, 5))
+            self.assertEqual(app.Report.load(report.path).state, "no_write")
+            self.assertFalse(unit.writes)
+        self.assertEqual(sum(r.attempted for r in app.report_history()), 1)
+
+    def test_lost_ack_and_failed_final_save(self):
+        original = app.private_write
+        unit = SimulatedHeadset("missing ack")
+        def fail_after_change(path, text):
+            if unit.writes:
+                raise OSError("no more space")
+            original(path, text)
+        with patch.object(app, "private_write", side_effect=fail_after_change):
+            self.assertEqual(self.run_unit(unit, app.Report("repair")), 4)
+        self.assertEqual(next(app.report_history()).state, "armed")
+        self.assertEqual(unit.writes, [app.CLEAR_REPORT])
+
+    def test_torn_checkpoint_keeps_previous_record(self):
+        report = app.Report("repair")
+        self.assertTrue(report.checkpoint("armed"))
+        with patch.object(app.os, "replace", side_effect=OSError):
+            self.assertFalse(report.checkpoint("verified"))
+        old, = app.report_history()
+        self.assertEqual(old.state, "armed")
+        self.assertEqual(list(self.folder.iterdir()), [old.path])
 
 
 class CommandLine(unittest.TestCase):
     def test_closed_hinge_commands(self):
-        for args, code, answers in [
-                (["--closed-hinge"], 6, []),
-                (["--check", "--closed-hinge"], 6, []),
-                (["--repair"], 3, []),
-                (["--repair", "--closed-hinge"], 5, ["CLEAR 0C"]),
-                (["--repair", "--closed-hinge"], 5, ["EXPERIMENTAL", "CLEAR 0C"]),
-                (["--repair", "--closed-hinge"], 4, ["EXPERIMENTAL", "CUPS OPEN CLEAR 01 0C"])]:
+        for args, code, answer in [
+                (["--closed-hinge"], 6, ""),
+                (["--check", "--closed-hinge"], 6, ""),
+                (["--repair"], 3, ""),
+                (["--repair", "--closed-hinge"], 5, "no"),
+                (["--repair", "--closed-hinge"], 4, " repair ")]:
             unit = SimulatedHeadset("both stay closed", pending=0x0C)
             terminal = io.StringIO()
             terminal.isatty = lambda: True
             session_type = app.Session
 
-            def answer(question):
-                if question.startswith("Type CUPS OPEN CLEAR"):
-                    unit.confirmed = True
-                return answers.pop(0)
+            def respond(question):
+                self.assertIn("REPAIR", question)
+                unit.confirmed = True
+                return answer
 
             with self.subTest(args=args, code=code), patch.object(sys, "stdin", terminal), \
-                 redirect_stdout(terminal), patch("builtins.input", side_effect=answer), \
+                 redirect_stdout(terminal), patch("builtins.input", side_effect=respond), \
                  patch.object(app, "usb_device", return_value=nullcontext((unit, unit.check_same))), \
                  patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)):
                 self.assertEqual(app.main(args), code)
-                self.assertFalse(answers)
                 self.assertEqual(len(unit.writes), int(code == 4))
 
-    def test_closed_hinge_always_requires_extra_consent(self):
-        for pair in [(1, 0xAE), (1, 0x0C), (0, 0x92)]:
-            expected = f"CUPS OPEN CLEAR {pair[0]:02X} {pair[1]:02X}"
-            with redirect_stdout(io.StringIO()), patch("builtins.input", side_effect=["EXPERIMENTAL", expected]) as ask:
-                self.assertEqual(app.prompt(pair, closed_hinge=True), expected)
-                self.assertIn("EXPERIMENTAL", ask.call_args_list[0].args[0])
-                self.assertIn(expected, ask.call_args_list[1].args[0])
-
-    def test_dynamic_prompt(self):
-        for selection, answers, expected in [
-                ((1, 0xAE), ["CLEAR AE"], "CLEAR AE"),
-                ((1, 0xB7), ["CLEAR B7"], ""),
-                ((1, 0xB7), ["EXPERIMENTAL", "CLEAR B7"], "CLEAR B7"),
-                ((1, 2), ["EXPERIMENTAL", "CLEAR 02"], "CLEAR 02"),
-                ((0, 0xAE), ["CLEAR 00 AE"], ""),
-                ((0, 0x92), ["CLEAR 00 92"], ""),
-                ((0, 0x92), ["EXPERIMENTAL", "CLEAR 00 92"], "CLEAR 00 92")]:
-            with self.subTest(answers=answers), redirect_stdout(io.StringIO()), \
-                 patch("builtins.input", side_effect=answers) as ask:
-                self.assertEqual(app.prompt(selection), expected)
-                if expected:
-                    self.assertIn(expected, ask.call_args.args[0])
-                self.assertEqual(ask.call_count, len(answers))
+    def test_confirmation(self):
+        for pair, closed, answer in product([(1, 0xAE), (1, 0x0C), (0, 0x92)], (True, False),
+                                            ("REPAIR", " rEpAiR ", "yes", "", "repair again", "CLEAR AE")):
+            with redirect_stdout(io.StringIO()) as out, patch("builtins.input", return_value=answer):
+                self.assertEqual(app.prompt(pair, closed_hinge=closed), answer.strip().lower() == "repair")
+                self.assertIn("any version or computer", out.getvalue())
 
     def test_usage_and_help(self):
         for args, code in [(["--chekc"], 64), (["--repair", "--check"], 64),
@@ -749,12 +884,16 @@ class CommandLine(unittest.TestCase):
                  patch.object(app, "Session", return_value=unit.session):
                 self.assertEqual(app.main(args), code)
                 self.assertEqual(len(unit.writes), int(args == ["--repair"] and code in (0, 4)))
+                self.assertNotIn(str(app.reports_folder()), terminal.getvalue())
         with patch.object(app, "usb_device", side_effect=app.Stop()), redirect_stdout(io.StringIO()):
             self.assertEqual(app.main(["--check"]), 1)
 
 
 class Window(unittest.TestCase):
     def setUp(self):
+        # Each test creates a separate Tcl interpreter. Reclaim references to
+        # earlier windows on Tk's main thread before starting another worker.
+        gc.collect()
         try:
             import tkinter as tk
         except ImportError:
@@ -764,220 +903,381 @@ class Window(unittest.TestCase):
         except tk.TclError:
             self.skipTest("No display available")
         root.withdraw()
-        self.addCleanup(root.destroy)
         self.root = root
 
-    def finish(self, check):
-        deadline = time.perf_counter() + 3
-        while check.instate(["disabled"]):
+        def destroy():
+            for event in root.tk.call("after", "info"):
+                # Aqua also queues native Tcl scripts, not Python callbacks.
+                root.tk.call("after", "cancel", event)
+            root.destroy()
+
+        self.addCleanup(destroy)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.folder = Path(directory.name)
+        self.units = []
+        self.active = None
+        self.consent = True
+        self.prompts = []
+        session_type = app.Session
+        patches = [
+            patch.object(app, "reports_folder", return_value=self.folder),
+            patch.object(app, "usb_device", self.device),
+            patch.object(app, "Session", lambda d, same, log, *unused: session_type(d, same, log, d)),
+            patch.object(app, "confirm_once", self.confirm),
+        ]
+        self.real_confirmation = app.confirm_once
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def device(self):
+        self.active = self.units.pop(0)
+        return nullcontext((self.active, self.active.check_same))
+
+    def confirm(self, parent, closed, exact):
+        self.prompts.append((closed, exact))
+        if not self.consent:
+            return False
+        return self.active.confirm((self.active.current, self.active.pending), closed_hinge=closed)
+
+    def invoke(self, ui, unit, action=None):
+        if isinstance(unit, str):
+            unit = SimulatedHeadset(unit)
+        self.units.append(unit)
+        (action or ui.primary.invoke)()
+        self.assertTrue(ui.busy)
+        self.assertEqual(str(ui.details.cget("state")), "disabled")
+        ui.close()
+        self.assertIn("Wait for this check", ui.note.cget("text"))
+        deadline = time.perf_counter() + 4
+        while ui.busy:
             self.assertLess(time.perf_counter(), deadline, "Window did not finish")
             self.root.update()
             time.sleep(.005)
+        self.assertIs(self.active, unit)
+        return unit
 
-    def test_closed_hinge_checkbox(self):
+    def test_guided_closed_case(self):
+        ui = app.RecoveryWindow(self.root)
+        self.assertEqual(ui.page, "start")
+        def windows_unit():
+            return SimulatedHeadset("both stay closed", pending=0x0C)
+        self.invoke(ui, windows_unit())
+        self.assertEqual(ui.page, "hinges")
+        self.assertIsNone(ui.match)
+        self.assertEqual(ui.primary.cget("text"), "Yes, check again")
+        self.assertFalse(self.active.writes)
+        self.invoke(ui, SimulatedHeadset("intermittent", pending=0x0C, reports_closed=True))
+        self.assertEqual(ui.page, "match")
+        self.assertEqual(ui.match, ((1, 12), True))
+        self.assertNotIn("0C", ui.title.cget("text") + ui.body.cget("text"))
+        self.assertFalse(self.active.writes)
+        unit = self.invoke(ui, windows_unit())
+        self.assertEqual(ui.page, "result")
+        self.assertEqual(self.prompts, [(True, False)])
+        self.assertEqual(unit.writes, [app.CLEAR_REPORT])
+        saved = app.Report.load(ui.last.path)
+        self.assertEqual(saved.state, "uncertain")
+        self.assertIn("Three 01 FF readings", saved.text())
+        self.assertIn("Do not repeat", saved.text())
+        self.invoke(ui, "", ui.check)
+        self.assertEqual(ui.page, "protected")
+        self.assertIsNone(ui.match)
+        ui.review()
+        self.assertFalse(ui.busy)
+
+    def test_advanced_slot_is_diagnostics_only(self):
+        ui = app.RecoveryWindow(self.root)
+        self.invoke(ui, SimulatedHeadset(current=0, pending=0x92))
+        self.assertEqual(ui.page, "diagnosis")
+        ui.review()
+        self.assertFalse(ui.busy)
+        self.assertFalse(self.prompts)
+        self.assertFalse(self.active.writes)
+
+    def test_matching_pair_and_consent(self):
+        ui = app.RecoveryWindow(self.root)
+        self.invoke(ui, "")
+        self.assertEqual(ui.page, "match")
+        unit = self.invoke(ui, SimulatedHeadset(pending=0xB7))
+        self.assertEqual(ui.page, "canceled")
+        self.assertFalse(unit.writes)
+        self.assertFalse(self.prompts)
+        self.consent = False
+        self.invoke(ui, "")
+        self.invoke(ui, "")
+        self.assertEqual(ui.page, "canceled")
+        self.assertFalse(self.active.writes)
+        self.consent = True
+        self.invoke(ui, "")
+        self.invoke(ui, "")
+        self.assertEqual(ui.page, "result")
+        self.assertEqual(ui.last.state, "verified")
+        self.assertEqual(self.prompts, [(False, True), (False, True)])
+        self.assertEqual(self.active.writes, [app.CLEAR_REPORT])
+        self.assertEqual(len(list(app.report_history())), 6)
+
+    def test_diagnostics_and_open_or_inconsistent_readings(self):
+        ui = app.RecoveryWindow(self.root)
+        for fault, page in [("healthy", "clear"), ("firmware", "unsupported"),
+                            ("closed once", "inconclusive"), ("folded responsive", "inconclusive"),
+                            ("folded silent", "inconclusive"), ("timeout", "inconclusive")]:
+            self.invoke(ui, fault, ui.check)
+            self.assertEqual(ui.page, page)
+            self.assertIsNone(ui.match)
+        self.invoke(ui, "", ui.check)
+        self.invoke(ui, "folded", ui.diagnose)
+        self.assertEqual(ui.page, "diagnosed")
+        self.assertIsNone(ui.match)
+        self.assertFalse(self.prompts)
+
+    def test_cleared_while_both_chips_still_report_folded(self):
+        ui = app.RecoveryWindow(self.root)
+        self.invoke(ui, SimulatedHeadset(pending=0xFF, reports_closed=True))
+        self.assertEqual(ui.page, "hinges")
+        self.invoke(ui, SimulatedHeadset(pending=0xFF, reports_closed=True))
+        self.assertEqual(ui.page, "clear")
+        self.assertIsNone(ui.match)
+        self.assertFalse(self.prompts)
+        self.assertFalse(self.active.writes)
+
+    def test_unavailable_confirmation_cancels_and_unblocks_ui(self):
         import tkinter as tk
-        from tkinter import messagebox, simpledialog, ttk, filedialog
-        root = self.root
-        session_type = app.Session
-        units = iter([SimulatedHeadset(fault, pending=0x0C, reports_closed=True) for fault in (
-            "both stay closed", "both stay closed", "intermittent", "intermittent",
-            "both stay closed", "both stay closed")])
-        active = None
+        ui = app.RecoveryWindow(self.root)
+        self.invoke(ui, "")
+        with patch.object(app, "confirm_once", self.real_confirmation), \
+             patch.object(tk.Toplevel, "grab_set", side_effect=tk.TclError("lost focus")):
+            self.invoke(ui, "")
+        self.assertFalse(self.active.writes)
+        self.assertEqual(ui.page, "canceled")
+        self.assertIn("confirmation", ui.title.cget("text"))
+        self.assertFalse(any(isinstance(w, tk.Toplevel) for w in self.root.winfo_children()))
+        self.invoke(ui, "healthy")
+        self.assertEqual(ui.page, "clear")
 
-        def next_device():
-            nonlocal active
-            active = next(units)
-            return nullcontext((active, active.check_same))
+    def test_interrupt_inside_confirmation_declines(self):
+        ui = app.RecoveryWindow(self.root)
+        self.invoke(ui, "")
+        with patch.object(app, "confirm_once", side_effect=KeyboardInterrupt), \
+             patch.object(self.root, "quit") as quit_window:
+            self.invoke(ui, "")
+        self.assertEqual(ui.page, "canceled")
+        self.assertFalse(self.active.writes)
+        quit_window.assert_called_once()
 
-        def confirm(title, question, parent):
-            self.assertIn("CUPS OPEN CLEAR 01 0C", question)
-            return active.confirm((1, 0x0C), closed_hinge=True)
+    def test_new_attempt_record_blocks_existing_match(self):
+        from tkinter import messagebox
+        ui = app.RecoveryWindow(self.root)
+        self.invoke(ui, "")
+        self.assertTrue(app.Report("repair").checkpoint("armed"))
+        ui.review()
+        self.assertEqual(ui.page, "previous")
+        self.assertFalse(ui.busy)
+        self.assertIsNone(ui.match)
+        with patch.object(messagebox, "askyesno", return_value=True):
+            self.invoke(ui, "", ui.different_pair)
+        self.assertEqual(ui.page, "match")
+        self.consent = False
+        self.invoke(ui, "")
+        self.assertEqual(self.prompts, [(False, True)])
+        self.assertFalse(self.active.writes)
 
-        def exercise_window():
-            option = next(w for w in root.winfo_children() if isinstance(w, ttk.Checkbutton))
-            bar = next(w for w in root.winfo_children() if isinstance(w, tk.Frame))
-            check, repair, diagnose, save = [w for w in bar.winfo_children() if isinstance(w, ttk.Button)]
-            self.assertTrue(option.instate(["!selected"]))
-            check.invoke()
-            self.finish(check)
-            self.assertTrue(repair.instate(["disabled"]))
-            option.invoke()
-            diagnose.invoke()
-            self.finish(check)
-            self.assertTrue(repair.instate(["disabled"]))
-            self.assertFalse(active.writes)
+    def interrupt_at(self, phase):
+        # Pause the actual worker at a checkpoint while the simulated main
+        # loop exits. It must finish the record before a second copy can open.
+        real_window = app.RecoveryWindow
+        save = app.Report.checkpoint
+        reached = threading.Event()
+        held = []
 
-            check.invoke()
-            self.assertTrue(option.instate(["disabled"]))
-            self.finish(check)
-            self.assertEqual(active.opens, 7)
-            self.assertTrue(any(w.cget("text") == "Potential match · 01 0C"
-                                for w in root.winfo_children() if isinstance(w, tk.Label)))
-            self.assertTrue(repair.instate(["!disabled"]))
-            self.assertFalse(active.writes)
-            option.invoke()
-            option.invoke()
-            self.assertTrue(repair.instate(["disabled"]))
-            check.invoke()
-            self.finish(check)
-            self.assertTrue(repair.instate(["!disabled"]))
-            consent.assert_not_called()
-            repair.invoke()
-            self.finish(check)
-            self.assertIn("physically unfolded", consent.call_args.args[1])
-            self.assertEqual(consent.call_args.kwargs["default"], "cancel")
-            typed.assert_called_once()
-            self.assertEqual(active.writes, [app.CLEAR_REPORT])
-            self.assertTrue(repair.instate(["disabled"]))
-            save.invoke()
-            report, = Path(folder).glob("solo-pro-*.txt")
-            contents = report.read_text(encoding="utf-8")
-            for phrase in ("mode=repair", "Experimental hinge check", "current=01 pending=0C",
-                           "Three 01 FF readings", "Do not repeat", "exit=4"):
-                self.assertIn(phrase, contents)
-            self.assertNotIn("CUPS OPEN CLEAR", contents)
-            self.assertEqual(contents.count(" cleanup ack "), 1)
-            check.invoke()
-            self.finish(check)
-            self.assertTrue(repair.instate(["disabled"]))
+        def create(root):
+            self.ui = real_window(root)
+            return self.ui
 
-        with (tempfile.TemporaryDirectory() as folder,
-              patch.object(filedialog, "askdirectory", return_value=folder),
-              patch.object(tk, "Tk", return_value=root),
-              patch.object(root, "mainloop", exercise_window),
-              patch.object(app, "usb_device", next_device),
-              patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)),
-              patch.object(messagebox, "askokcancel", return_value=True) as consent,
-              patch.object(simpledialog, "askstring", side_effect=confirm) as typed):
-            self.assertEqual(app.gui(), 0)
+        def pause(report, state):
+            saved = save(report, state)
+            if state == phase:
+                reached.set()
+                if not self.ui.stopping.wait(3):
+                    raise AssertionError("Shutdown never arrived")
+            if state in ("no_write", "verified", "uncertain") and self.ui.stopping.is_set():
+                try:
+                    with app.session_lock():
+                        held.append(False)
+                except app.SessionBusy:
+                    held.append(True)
+            return saved
 
-    def test_review_close_and_uncertain_result(self):
+        def interrupt():
+            self.ui.match = (app.OBSERVED_SELECTION, False)
+            self.ui.review()
+            deadline = time.perf_counter() + 4
+            while not reached.is_set():
+                self.assertLess(time.perf_counter(), deadline)
+                if phase == "confirm":
+                    if not self.ui.messages.empty():
+                        kind, _ = self.ui.messages.get()
+                        if kind == "confirm":
+                            break  # Exit before answering the worker's question.
+                else:
+                    self.ui.handle_messages()
+                time.sleep(.002)
+            raise KeyboardInterrupt
+
+        self.units.append(SimulatedHeadset())
+        with patch("tkinter.Tk", return_value=self.root), \
+             patch.object(self.root, "mainloop", side_effect=interrupt), \
+             patch.object(app, "RecoveryWindow", side_effect=create), \
+             patch.object(app.Report, "checkpoint", pause), redirect_stdout(io.StringIO()):
+            self.assertEqual(app.gui(), 130)
+        self.assertFalse(self.ui.thread.is_alive())
+        self.assertEqual(held, [True, True] if phase == "uncertain" else [True])
+        with app.session_lock():
+            record, = app.report_history()
+        self.assertEqual(record.state, "verified" if phase == "uncertain" else "no_write")
+        self.assertEqual(len(self.active.writes), int(phase == "uncertain"))
+
+    def test_repeated_interrupt_cannot_release_session_during_join(self):
+        ui = app.RecoveryWindow(self.root)
+        previous = signal.getsignal(signal.SIGINT)
+        ui.thread = Mock(ident=1)
+
+        def join():
+            self.assertTrue(ui.stopping.is_set())
+            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+
+        ui.thread.join.side_effect = join
+        ui.shutdown()
+        ui.thread.join.assert_called_once()
+        self.assertIs(signal.getsignal(signal.SIGINT), previous)
+
+    def test_interrupt_before_consent(self):
+        self.interrupt_at("confirm")
+
+    def test_interrupt_during_final_sampling(self):
+        self.interrupt_at("armed")
+
+    def test_interrupt_during_verification(self):
+        self.interrupt_at("uncertain")
+
+    def test_two_copies_do_not_expose_or_overwrite_live_attempt(self):
+        from tkinter import messagebox
+        report = app.Report("repair")
+        loaded = []
+        real_window = app.RecoveryWindow
+
+        def make_window(root):
+            loaded.append(real_window(root))
+            return loaded[-1]
+
+        def wait_for_completion(title, notice, **kwargs):
+            self.assertIn("Keep the headphones connected", notice)
+            self.assertFalse(loaded)
+            self.assertTrue(report.checkpoint("verified"))
+            first.close()
+            return True
+
+        def run_idle():
+            self.assertEqual(loaded[0].previous.state, "verified")
+            self.assertEqual(loaded[0].page, "previous")
+            with self.assertRaises(app.SessionBusy):
+                with app.session_lock():
+                    self.fail("Idle window allowed a competing process")
+
+        with ExitStack() as first:
+            first.enter_context(app.session_lock())
+            self.assertTrue(report.checkpoint("armed"))
+            with patch.object(app, "usb_device") as usb, redirect_stdout(io.StringIO()):
+                self.assertEqual(app.main(["--check"]), 1)
+                usb.assert_not_called()
+            with patch("tkinter.Tk", return_value=self.root), \
+                 patch.object(self.root, "mainloop", side_effect=run_idle), \
+                 patch.object(messagebox, "askretrycancel", side_effect=wait_for_completion), \
+                 patch.object(app, "RecoveryWindow", side_effect=make_window):
+                self.assertEqual(app.gui(), 0)
+        self.assertEqual(next(app.report_history()).state, "verified")
+
+    def test_previous_attempt_survives_new_check(self):
+        report = app.Report("repair")
+        self.assertTrue(report.checkpoint("armed"))
+        self.assertTrue(app.Report("check").checkpoint("no_write"))
+        ui = app.RecoveryWindow(self.root)
+        self.assertEqual(ui.page, "previous")
+        self.assertIn(app.INTERRUPTED, ui.last.text())
+        self.assertEqual(ui.last.path, report.path)
+        self.invoke(ui, "", ui.check)
+        self.assertEqual(ui.page, "protected")
+        self.assertFalse(self.prompts)
+        self.assertFalse(self.active.writes)
+
+    def during_dialog(self, callback):
         import tkinter as tk
-        from tkinter import messagebox, simpledialog, ttk, filedialog
-        root = self.root
+        errors = []
+        def find():
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel))
+            def children(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from children(child)
+            try:
+                callback(dialog, list(children(dialog)))
+            except Exception as exc:
+                errors.append(exc)
+                dialog.destroy()
+        self.root.after(40, find)
+        self.addCleanup(lambda: self.assertEqual(errors, []))
 
-        # Exercise the real worker, checks, queue and consent logic with fake USB.
-        units = iter([SimulatedHeadset(), SimulatedHeadset("folded"), SimulatedHeadset("folded"),
-                      SimulatedHeadset(), SimulatedHeadset("cancel"),
-                      SimulatedHeadset(pending=0xB7), SimulatedHeadset(pending=0xFE),
-                      SimulatedHeadset(current=0, pending=0x92), SimulatedHeadset(pending=0x92),
-                      SimulatedHeadset(pending=0xB7), SimulatedHeadset(pending=0xB7),
-                      SimulatedHeadset(current=0, pending=0x92),
-                      SimulatedHeadset("missing ack", current=0, pending=0x92),
-                      SimulatedHeadset()])
-        active = None
-        session_type = app.Session
+    def test_consent_is_explicit(self):
+        import tkinter as tk
+        from tkinter import ttk
+        app.RecoveryWindow(self.root)
+        for approve in (False, True):
+            def click(dialog, widgets):
+                send = next(w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "Attempt repair once")
+                cancel = next(w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "Cancel")
+                self.assertTrue(send.instate(["disabled"]))
+                self.assertEqual(str(cancel.cget("default")), "active")
+                consent = next(w for w in widgets if isinstance(w, tk.Checkbutton))
+                self.assertIn("version or computer", consent.cget("text"))
+                if approve:
+                    consent.invoke()
+                    self.assertTrue(send.instate(["!disabled"]))
+                    send.invoke()
+                else:
+                    cancel.invoke()
+            self.during_dialog(click)
+            self.assertEqual(self.real_confirmation(self.root, True, False), approve)
 
-        def next_device():
-            nonlocal active
-            active = next(units)
-            return nullcontext((active, active.check_same))
+    def test_owner_checklist_copy_and_delete(self):
+        from tkinter import messagebox, ttk
+        report = app.Report("repair")
+        report.checkpoint("uncertain")
+        ui = app.RecoveryWindow(self.root)
 
-        def confirm(title, question, parent):
-            if "CLEAR AE" in question:
-                return active.confirm((1, 0xAE))
-            if "CLEAR 00 92" in question:
-                return active.confirm((0, 0x92))
-            return None
+        def respond(dialog, widgets):
+            boxes = [w for w in widgets if isinstance(w, ttk.Combobox)]
+            self.assertEqual([w.get() for w in boxes], ["Not tested"]*4)
+            boxes[1].set("Yes")
+            next(w for w in widgets if isinstance(w, ttk.Button) and w.cget("text") == "Save answers").invoke()
+        self.during_dialog(respond)
+        ui.bluetooth()
+        self.assertEqual(app.Report.load(report.path).outcomes[1], "Yes")
 
-        def exercise_window():
-            bar = next(w for w in root.winfo_children() if isinstance(w, tk.Frame))
-            check, repair, diagnose, save = [w for w in bar.winfo_children() if isinstance(w, ttk.Button)]
-            log = next(w for w in root.winfo_children() if isinstance(w, tk.Text))
-
-            def finish():
-                self.finish(check)
-
-            self.assertTrue(repair.instate(["disabled"]))
-            self.assertTrue(save.instate(["disabled"]))
-            check.invoke()
-            finish()
-            self.assertTrue(repair.instate(["!disabled"]))
-            diagnose.invoke()
-            self.assertTrue(save.instate(["disabled"]))
-            finish()
-            self.assertTrue(repair.instate(["disabled"]))
-            self.assertFalse(active.writes)
-            save.invoke()
-            report, = Path(folder).glob("solo-pro-*.txt")
-            contents = report.read_text(encoding="utf-8")
-            self.assertIn("mode=diagnose", contents)
-            self.assertIn("12 closed", contents)
-            self.assertIn("current=01 pending=AE", contents)
-            self.assertIn("Update status replies 3/3", contents)
-            self.assertNotIn("Matched the 01 AE", contents)
-            self.assertNotIn(folder, contents)
-            check.invoke()
-            finish()
-            self.assertTrue(repair.instate(["disabled"]))
-            self.assertEqual(active.statuses, 2)
-            self.assertFalse(active.writes)
-            # The original case goes straight to the value-specific prompt.
-            check.invoke()
-            finish()
-            repair.invoke()
-            finish()
-            consent.assert_not_called()
-            typed.assert_called_once()
-            self.assertIn("CLEAR AE", typed.call_args.args[1])
-            self.assertFalse(active.writes)
-            typed.reset_mock()
-
-            # Changing either byte between the window's check and review cancels.
-            for _ in range(2):
-                check.invoke()
-                finish()
-                self.assertTrue(repair.instate(["!disabled"]))
-                repair.invoke()
-                finish()
-                self.assertIn("changed since", log.get("1.0", "end"))
-                consent.assert_not_called()
-                typed.assert_not_called()
-                self.assertFalse(active.writes)
-
-            # Declining experimental consent skips the typed confirmation.
-            check.invoke()
-            finish()
-            repair.invoke()
-            finish()
-            self.assertEqual(consent.call_count, 1)
-            self.assertIn("01 B7", consent.call_args.args[1])
-            self.assertNotIn(app.SLOT_ZERO_WARNING, consent.call_args.args[1])
-            typed.assert_not_called()
-            self.assertFalse(active.writes)
-
-            check.invoke()
-            finish()
-            repair.invoke()
-            commands = [root.protocol("WM_DELETE_WINDOW")]
-            if root.tk.call("tk", "windowingsystem") == "aqua":
-                commands.append("::tk::mac::Quit")
-            for command in commands:
-                root.tk.call(command)
-            finish()
-            text = log.get("1.0", "end")
-            self.assertEqual(text.count("Wait for this check"), len(commands))
-            self.assertIn(app.UNCERTAIN, text)
-            self.assertIn("Three 00 FF readings", text)
-            self.assertIn("00 92", consent.call_args.args[1])
-            self.assertIn(app.SLOT_ZERO_WARNING, consent.call_args.args[1])
-            self.assertEqual(consent.call_args.kwargs["default"], "cancel")
-            self.assertIn("CLEAR 00 92", typed.call_args.args[1])
-            self.assertEqual(active.writes, [app.CLEAR_REPORT])
-            typed.assert_called_once()
-            check.invoke()
-            finish()
-            self.assertTrue(repair.instate(["disabled"]))
-
-        with (tempfile.TemporaryDirectory() as folder,
-              patch.object(filedialog, "askdirectory", return_value=folder),
-              patch.object(tk, "Tk", return_value=root),
-              patch.object(root, "mainloop", exercise_window),
-              patch.object(app, "usb_device", next_device),
-              patch.object(app, "Session", lambda d, same, log: session_type(d, same, log, d)),
-              patch.object(messagebox, "askokcancel", side_effect=[False, True]) as consent,
-              patch.object(simpledialog, "askstring", side_effect=confirm) as typed):
-            self.assertEqual(app.gui(), 0)
+        def copy(dialog, widgets):
+            buttons = {w.cget("text"): w for w in widgets if isinstance(w, ttk.Button)}
+            with patch.object(dialog, "clipboard_clear"), patch.object(dialog, "clipboard_append") as clipboard:
+                buttons["Copy report"].invoke()
+                self.assertIn("Both ears play = Yes", clipboard.call_args.args[0])
+            with patch.object(messagebox, "askyesno", side_effect=[False, True]):
+                buttons["Delete"].invoke()
+                self.assertTrue(report.path.exists())
+                buttons["Delete"].invoke()
+            dialog.destroy()
+        self.during_dialog(copy)
+        ui.reports()
+        self.assertFalse(report.path.exists())
+        self.assertIsNone(ui.last)
 
 
 if __name__ == "__main__":

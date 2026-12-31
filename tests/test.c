@@ -65,34 +65,18 @@ static void wireTests(void) {
     assert(parseReply(CLEAR_PENDING, 0x6d, p, 13, &out) == BAD_REPORT);
     p[5] = 0x23; p[4] = 1; seal(p);
     assert(parseReply(CLEAR_PENDING, 0x6d, p, 13, &out) == IGNORE);
-    assert(approve(1, 0xae, "CLEAR AE\n"));
-    assert(!approve(1, 0xae, "clear ae\n") && !approve(1, 0xae, "CLEAR AE \n"));
-    assert(!approve(1, 0xae, "") && !approve(1, 0xae, "CLEAR AE"));
-    assert(!approve(1, 0xae, "CLEAR B7\n"));
-    assert(!approve(1, 0xb7, "CLEAR B7\n"));
-    assert(!approve(1, 0xb7, "EXPERIMENTAL\nCLEAR AE\n"));
-    assert(!approve(1, 0xb7, "EXPERIMENTAL\nCLEAR b7\n"));
-    assert(!approve(1, 0xb7, "EXPERIMENTAL\n"));
-    assert(approve(1, 0xb7, "EXPERIMENTAL\nCLEAR B7\n"));
-    assert(approve(1, 2, "EXPERIMENTAL\nCLEAR 02\n"));
-    assert(!approve(1, 0xff, "EXPERIMENTAL\nCLEAR FF\n"));
-    assert(approve(0, 0x92, "EXPERIMENTAL\nCLEAR 00 92\n"));
-    assert(!approve(0, 0x92, "CLEAR 00 92\n"));
-    assert(!approve(0, 0x92, "EXPERIMENTAL\nCLEAR 92\n"));
-    assert(!approve(0, 0x92, "EXPERIMENTAL\nCLEAR 01 92\n"));
-    assert(!approve(0, 0x92, "EXPERIMENTAL\nCLEAR 00 AE\n"));
-    assert(!approve(0, 0xae, "CLEAR AE\n"));
-    assert(!approve(0, 0xae, "CLEAR 00 AE\n"));
-    assert(approve(0, 0xae, "EXPERIMENTAL\nCLEAR 00 AE\n"));
-    assert(!approve(2, 0x92, "EXPERIMENTAL\nCLEAR 92\n"));
-    assert(!approve(0, 1, "EXPERIMENTAL\nCLEAR 00 01\n"));
-    assert(approveMode(1, 0x0c, "EXPERIMENTAL\nCUPS OPEN CLEAR 01 0C\n", true));
-    assert(approveMode(0, 0xb7, "EXPERIMENTAL\nCUPS OPEN CLEAR 00 B7\n", true));
-    assert(!approveMode(1, 0x0c, "EXPERIMENTAL\nCLEAR 0C\n", true));
-    assert(!approveMode(1, 0x0c, "EXPERIMENTAL\nCUPS OPEN CLEAR 00 0C\n", true));
-    assert(!approveMode(1, 0xae, "CUPS OPEN CLEAR 01 AE\n", true));
-    assert(!approveMode(1, 0xae, "EXPERIMENTAL\nCUPS OPEN CLEAR 01 0C\n", true));
-    assert(!approveMode(1, 0xff, "EXPERIMENTAL\nCUPS OPEN CLEAR 01 FF\n", true));
+    assert(approve(1, 0xae, "repair\n"));
+    assert(approve(1, 0xb7, "  RePair \r\n"));
+    assert(approve(0, 0x92, "REPAIR\n"));
+    assert(approveMode(1, 0x0c, "repair\n", true));
+    assert(approveMode(0, 0xb7, " REPAIR\t\n", true));
+    assert(!approve(1, 0xae, "") && !approve(1, 0xae, "REPAIR"));
+    assert(!approve(1, 0xae, "yes\n") && !approve(1, 0xae, "REPAIR again\n"));
+    assert(!approveMode(1, 0xae, "CLEAR AE\n", true));
+    assert(!approve(1, 0xff, "REPAIR\n"));
+    assert(!approve(0, 0, "REPAIR\n"));
+    assert(!approve(2, 0x92, "REPAIR\n"));
+    assert(!approveMode(0, 1, "REPAIR\n", true));
 }
 
 typedef enum {
@@ -303,14 +287,15 @@ static void simulate(Case c, bool repair, Outcome expected, int writes, unsigned
         assert(f.prompts == 1 && f.hingeReads == f.opens - 1);
     if (!repair || c == CHANGED_EARLY || c == SLOT_EARLY || current > 1 ||
         pending < 2 || pending == 0xff) assert(!f.prompts);
-    if (c == CHANGED_LATE || c == SLOT_LATE) assert(f.prompts == 1);
+    if (repair && (c == CHANGED_LATE || c == SLOT_LATE)) assert(f.prompts == 1);
     if (actual == MATCH || actual == POSSIBLE || (c == DIFFERENT_STATUS && offset == 21) ||
         (actual == SUCCESS && writes) || c == SLOT_AFTER || c == SLOT_LAST || c == LOST_ACK) {
         char text[2048] = {0};
         rewind(log);
         assert(fread(text, 1, sizeof text - 1, log) > 0);
         if (actual == SUCCESS) assert(strstr(text, current ? "three 01 FF" : "three 00 FF"));
-        if (c == LOST_ACK) assert(strstr(text, current ? "show 01 FF" : "show 00 FF"));
+        if (writes) assert(strstr(text, "any version or computer"));
+        if (repair && c == LOST_ACK) assert(strstr(text, current ? "show 01 FF" : "show 00 FF"));
         if (c == SLOT_AFTER || c == SLOT_LAST)
             assert(strstr(text, "Active slot changed") && strstr(text, "Do not repeat"));
         if (actual == MATCH) assert(strstr(text, "Matched the 01 AE"));
@@ -439,8 +424,43 @@ static void closedTests(void) {
         }
 }
 
+// The same input states and expected decisions exercise the Python CLI.
+// All post-write responses are simulations, including the Windows examples.
+static void sharedCases(void) {
+    static const struct { const char *name; Case fault; } cases[] = {
+        {"original", ORIGINAL}, {"windows", CLOSED}, {"intermittent", INTERMITTENT},
+        {"other", ORIGINAL}, {"slot-zero", ORIGINAL}, {"healthy", HEALTHY},
+        {"unsupported", BAD_AUDIO}, {"expired", STALE_STATUS}, {"changed", CHANGED_LATE},
+        {"lost-ack", LOST_ACK}, {"disconnect", GONE_AFTER_WRITE}
+    };
+    FILE *file = fopen("tests/cases.tsv", "r");
+    char line[256], name[32];
+    assert(file && fgets(line, sizeof line, file));
+    unsigned rows = 0;
+    while (fgets(line, sizeof line, file)) {
+        unsigned slot, pending, closed, check, repair, writes;
+        assert(sscanf(line, "%31s %x %x %u %u %u %u", name, &slot, &pending, &closed,
+                      &check, &repair, &writes) == 7);
+        size_t i = 0;
+        while (i < sizeof cases / sizeof *cases && strcmp(cases[i].name, name)) i++;
+        assert(i < sizeof cases / sizeof *cases);
+        Case fault = cases[i].fault;
+        if (closed) {
+            closedCase(fault, slot, pending, false, check, 0);
+            closedCase(fault, slot, pending, true, repair, writes);
+        } else {
+            simulate(fault, false, check, 0, 0, slot, pending);
+            simulate(fault, true, repair, writes, 0, slot, pending);
+        }
+        rows++;
+    }
+    assert(!ferror(file) && rows == sizeof cases / sizeof *cases);
+    fclose(file);
+}
+
 int main(void) {
     wireTests();
+    sharedCases();
     closedTests();
     diagnostic(CLOSED, STOP, "12 closed");
     diagnostic(CLOSED_RESPONSIVE, STOP, "Audio hinge 01");

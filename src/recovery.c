@@ -1,5 +1,6 @@
 #include "solo.h"
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 
 typedef struct {
@@ -136,21 +137,17 @@ static bool originalCase(Selection value) {
 
 bool confirmSelection(FILE *in, FILE *out, Selection value, bool closedHinge) {
     if (!eligible(value)) return false;
-    char line[48], expected[48];
-    if (closedHinge || !originalCase(value)) {
-        fprintf(out, "No verified recovery for %02X %02X with these hinge readings. Type EXPERIMENTAL to continue, "
-                     "or press Return to cancel > ", value.current, value.pending);
-        fflush(out);
-        if (!fgets(line, sizeof line, in) || strcmp(line, "EXPERIMENTAL\n")) return false;
-    }
-    if (closedHinge)
-        snprintf(expected, sizeof expected, "CUPS OPEN CLEAR %02X %02X", value.current, value.pending);
-    else
-        snprintf(expected, sizeof expected, "CLEAR %s%02X", value.current == 0 ? "00 " : "", value.pending);
-    fprintf(out, "Type %s to proceed once, or press Return to cancel > ", expected);
+    if (closedHinge || !originalCase(value))
+        fprintf(out, "No verified recovery for %02X %02X with these hinge readings.\n",
+                value.current, value.pending);
+    fprintf(out, "Type REPAIR to attempt once, or press Return to cancel > ");
     fflush(out);
-    size_t n = strlen(expected);
-    return fgets(line, sizeof line, in) && !strncmp(line, expected, n) && line[n] == '\n';
+    char line[64];
+    if (!fgets(line, sizeof line, in) || !strchr(line, '\n')) return false;
+    const char *start = line + strspn(line, " \t");
+    size_t n = strcspn(start, " \t\r\n");
+    return n == 6 && !strncasecmp(start, "repair", n) &&
+           start[n + strspn(start+n, " \t\r")] == '\n';
 }
 
 // Measurements never set s->selection or qualify a device for repair. One
@@ -528,7 +525,9 @@ Outcome runSession(Link *link, bool repair, bool closedHinge) {
                   closedHinge ? " --closed-hinge" : "");
         return exact ? MATCH : POSSIBLE;
     }
-    say(link, "\nOnly continue for non-pairing Solo Pro headphones with repeating taps.\n"
+    say(link, "\nOnly continue if the headphones flash white, tap repeatedly and won't pair.\n"
+          "Stop if anyone has already attempted this USB repair on this pair, "
+          "with any version or computer.\n"
           "Do not continue if an update is in progress or another tool is using them.\n"
           "One experimental USB request will change saved update and retry state.\n"
           "It may interrupt an update or leave the headphones unusable. There is no undo.\n"
@@ -561,7 +560,8 @@ Outcome runSession(Link *link, bool repair, bool closedHinge) {
     bool verified = verify(&s);
     if (verified && accepted) {
         say(link, "USB verification passed. Four open readings and three %02X FF replies.\n"
-                     "Unplug, fold for 10 seconds, reopen, then check Bluetooth pairing and playback.\n",
+                     "Do not repeat the repair. Unplug, fold for 10 seconds, reopen, "
+                     "then check Bluetooth pairing and playback.\n",
                 s.selection.current);
         return SUCCESS;
     }

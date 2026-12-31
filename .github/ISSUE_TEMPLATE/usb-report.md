@@ -1,21 +1,30 @@
 ---
 name: Solo Pro USB report
-about: Report a failed check, timing measurements or a recovery result
+about: Share a check, an attempted repair or what happened afterward
 ---
 
-### What happened?
+### Symptoms and result
 
-Describe the LED, any repeating sounds, Bluetooth visibility and the message the tool displayed.
+What did the light do? Did you hear repeating taps? Could a phone or computer find the headphones? What did the tool say, and did it finish?
 
 ### Setup
 
 - Headphone model and operating system
-- Native Mac tool, Python terminal or Python window
-- Direct USB connection or hub
-- Actual earcup position for each attached file (both unfolded, folded or moved during the run)
+- Python window, Python terminal or native Mac tool, plus version if known
+- Direct data cable or hub
+- Actual cup position during the check, including any movement
 
-### USB log
+### After unplugging and folding, if applicable
 
-Attach a reviewed `solo-pro-*.txt` file by dragging it here. Run the read-only `--diagnose` command or use **Diagnose USB** followed by **Save log…**. Keep the cups unfolded even if the controller reports closed. Please use the current tool for a **USB report v2** log. A regular check with `--check --log` may also help.
+Please answer Yes, No or Not tested for each.
 
-Please omit serial numbers, Bluetooth addresses and personal device names. Never run or repeat a repair just to get a log. If you already attempted a repair, describe pairing and audio after folding and reopening.
+- Bluetooth paired
+- Audio played in both ears
+- Reconnected after folding and reopening again
+- Repeating taps stopped
+
+### Optional USB report
+
+In **Details & reports**, select the relevant run, review it and use **Copy report** or **Open reports folder**. Attach the `solo-pro-*.txt` file or paste the report here. Terminal tools also print the local location. Omit personal information, serial numbers, addresses and device names.
+
+If you lost the report, your observations are still useful. **Never run or repeat a repair to get a report.**

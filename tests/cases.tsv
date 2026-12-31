@@ -1,0 +1,12 @@
+case	active	pending	closed	check_exit	repair_exit	writes
+original	01	AE	0	2	0	1
+windows	01	0C	1	6	4	1
+intermittent	01	0C	1	6	0	1
+other	01	B7	0	6	0	1
+slot-zero	00	92	0	6	0	1
+healthy	01	FF	0	0	0	0
+unsupported	01	AE	0	3	3	0
+expired	01	AE	0	2	3	0
+changed	01	AE	0	2	3	0
+lost-ack	01	AE	0	2	4	1
+disconnect	01	AE	0	2	4	1
