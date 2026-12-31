@@ -72,7 +72,7 @@ The test takes up to about 90 seconds and automatically saves a text log. To rec
 Use this **experimental** option only for non-pairing Solo Pro headphones with white flashes and repeating taps, fully unfolded cups, and consistent `00` replies from **both** chips in the diagnostic log. No one has verified this repair on headphones with those hinge readings. A hinge fault could still prevent pairing. A write could interrupt an update or leave the headphones unusable. Stop if an update is running.
 
 1. If you already have the window working, close it, replace just [solo_pro.py](../solo_pro.py) and reopen the window as before. Keep the cups fully unfolded and still.
-2. Tick **Both cups are open but report closed (experimental)**. Click **Check headphones**. This step is read-only. Changing the checkbox requires a fresh check.
+2. Tick **Both cups are open but report closed (experimental)**. Click **Check headphones**. This step is read-only. If you see **Skipping this round**, keep the cups open and let the check finish. It can take up to 75 seconds. Changing the checkbox requires a fresh check.
 3. For a **potential match**, verify that the two values match your earlier log. If you choose to proceed, select **Review repair…**. Read the warning and type the exact phrase shown. For example, a headset reporting `01 0C` asks for `CUPS OPEN CLEAR 01 0C`. The tool reads these bytes automatically. There is no setting to enter a different value.
 4. Keep the cable connected until the program finishes. Click **Save log…** before closing the window or starting another check. Unplug, fold for 10 seconds, reopen and test pairing and playback.
 

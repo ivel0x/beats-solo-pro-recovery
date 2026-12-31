@@ -87,7 +87,9 @@ Consider this option only if both cups are **fully unfolded**, the headphones fl
 - **Python window** — Tick **Both cups are open but report closed (experimental)** and click **Check headphones**. This is read-only. If it finds a potential match, read the [Windows instructions](docs/python.md#when-open-cups-report-closed) before choosing **Review repair…**.
 - **Terminal** — Add `--closed-hinge` to the read-only command, for example `sh ./solo-pro --check --closed-hinge` on macOS. If it reports a potential match and you accept the risks, replace `--check` with `--repair` and keep `--closed-hinge`. Add `--log` to save the report.
 
-The option only changes which hinge readings qualify. Both chips must explicitly report `00` on each pre-repair check. The tool still reads both selection bytes, applies the usual limits and rechecks them after confirmation. All cases in this mode require experimental consent, even `01 AE`. The terminal asks for `EXPERIMENTAL` first. Both interfaces then ask for the phrase matching your readings, for example `CUPS OPEN CLEAR 01 0C`.
+Leave the tool running if it says **Skipping this round**. A missed read discards that round. The next round starts with fresh hinge requests. Both chips must explicitly report `00` for a round to count. An open reply stops this mode. Each check can take up to 75 seconds.
+
+The tool still reads both selection bytes, applies the usual limits and rechecks them after confirmation. All cases in this mode require experimental consent, even `01 AE`. The terminal asks for `EXPERIMENTAL` first. Both interfaces then ask for the phrase matching your readings, for example `CUPS OPEN CLEAR 01 0C`.
 
 After one attempt, keep the cable connected until the result appears. If the hinges still report closed, three `01 FF` replies on slot `01` indicate that the pending value reads as cleared. The tool still reports an uncertain outcome. **Do not repeat the repair.** Save the log, unplug, fold for 10 seconds, reopen and test Bluetooth and audio.
 

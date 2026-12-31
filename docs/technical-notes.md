@@ -54,7 +54,11 @@ In an earlier comparison on the faulty pair, 6 of 6 version requests sent about 
 
 The [Windows diagnostic report](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1#issuecomment-8240240586) contained 12 closed readings from each chip, eight identical `01 0C` replies and three matching status replies. All three version reads targeting 50 ms succeeded. This is evidence of a consistent pending selection. It does not establish the cause of the hinge readings or prove that cleanup will work.
 
-The GUI checkbox and `--closed-hinge` select a separate hinge requirement for a check or repair. They are off by default. Every pre-write round requires an explicit `00` from each chip. An open reply, timeout on either hinge or invalid reply stops this path. The same firmware, eligible values, two timed version reads and update status checks apply. The checkbox never overrides either selection byte. Switching it invalidates the previous GUI check.
+The GUI checkbox and `--closed-hinge` select a separate hinge requirement for a check or repair. They are off by default. Each usable round requires an explicit `00` from each chip. An open reply, invalid response, different build, changed selection or mismatched update status stops this path. The checkbox never overrides either selection byte. Switching it invalidates the previous GUI check.
+
+In a [follow-up Windows check](https://github.com/ivel0x/beats-solo-pro-recovery/issues/1#issuecomment-8240749385) the audio hinge timed out on the fourth round. The tool now skips rounds with a timeout on either hinge, the audio version or the read-only update status. Each new round starts with a fresh controller hinge request. Earlier validated version readings still count and the selection must stay consistent. A timeout supplies no hinge value, timing cue or update status.
+
+Sampling is bounded by 26 rounds or 75 seconds per check, whichever comes first. After approval the tool requires a fresh version and matching status. Only a validated status reply starts the final 20-second window for a fresh pair of hinge readings. A missed read cannot extend either deadline. The cleanup request is never retried.
 
 All matches in this mode are experimental. Approval requires the extra consent step and `CUPS OPEN CLEAR` followed by both observed bytes, including the active slot. The same device must pass the fresh version, status and timing checks before the single fixed request. The tool only reads the hinge state. The cleanup packet contains no user-supplied value.
 
@@ -83,7 +87,7 @@ The report uses elapsed time from the start of the session. Each request has a s
 - After an audio `01` or timeout, the tool tries a direct read. These replies count toward the totals and stay separate from the timing comparison.
 - A repeated current/pending pair and matching status fields describe the saved state. They cannot establish the physical hinge position or a safe write time. A controller and audio chip that both report `00` do not show the open/closed mismatch seen in the original recovery.
 
-**Repair remains separate.** It has no extra controller hinge retries or observation rounds. The standard path requires open controller readings before offering confirmation, during the fresh checks before cleanup and during verification. The [closed hinge option](#closed-hinge-option) requires its own checks. No diagnostic results carry into repair mode.
+**Repair remains separate.** The standard repair path stops on a missed controller hinge reading. It requires open controller readings before offering confirmation, during the fresh checks before cleanup and during verification. The [closed hinge option](#closed-hinge-option) requires its own checks. No diagnostic results carry into repair mode.
 
 **Saving reports.** The tool collects the report in memory and writes it after USB work finishes. Each save creates a new text file. The last line records the exit code. A terminal save failure prints the report for copying and preserves the original result.
 

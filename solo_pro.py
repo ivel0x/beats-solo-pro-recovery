@@ -64,10 +64,6 @@ class Stop(Exception):
     """A device, protocol, or timing prerequisite was not satisfied."""
 
 
-class HingeUnconfirmed(Stop):
-    """The controller returned closed or exhausted the read timeout budget."""
-
-
 class Report:
     """Collect tool messages and selected fields in memory, never stdin or raw HID data."""
 
@@ -346,20 +342,19 @@ class Session:
             raise Stop("Could not verify controller 1.9.12.")
         self.log("Controller 1.9.12 verified.")
 
-    def controller_open(self):
+    def controller_hinge(self, timeout=READ_LIMIT):
+        """Return the validated byte, or None on timeout. Never infer a position."""
         while True:
             self.check_same()
-            data, _ = self.read("open")
-            if data is not None:
-                return data == b"\x01"  # parse_reply accepts only 00 and 01.
-            if not self.retries:
-                raise HingeUnconfirmed("Controller hinge timed out after 1.85 s. Hinge state unknown. Run --diagnose.")
+            data, _ = self.read("open", timeout=timeout)
+            if data is not None or not self.retries:
+                return data
             self.retries -= 1
             self.log("Controller hinge timed out after 1.85 s. Retrying the read.")
             self.clock.sleep(.25)
 
-    def version(self, *, cue=None):
-        data, at = self.read("version", cue=cue, target=50)
+    def version(self, *, cue=None, timeout=READ_LIMIT):
+        data, at = self.read("version", cue=cue, target=50, timeout=timeout)
         if data is None:
             return None, at
         if data[:12] != AUDIO_BUILD:
@@ -511,35 +506,52 @@ class Session:
         required = 1 if final else 2
         expires = self.now() + 75
         status_at = None
+
+        def read_limit():
+            if not self.closed_hinge:
+                return READ_LIMIT
+            remaining = expires - self.now()
+            if remaining <= 0:
+                if status_at is not None:
+                    raise Stop("The update status expired before a new startup reply.")
+                raise Stop("The 75-second sampling period ended. Too few usable replies.")
+            return min(READ_LIMIT, remaining)
+
         for i in range(26):
-            if self.now() >= expires:
+            delay = DELAYS[i % len(DELAYS)]
+            if self.now() + (delay if self.closed_hinge else 0) >= expires:
                 break
             if i and i % 5 == 0:
                 self.log("Still waiting for the audio chip...")
-            self.clock.sleep(DELAYS[i % len(DELAYS)])
-            try:
-                opened = self.controller_open()
-                if self.closed_hinge:
-                    if opened:
-                        raise Stop("Controller reports open. Stop and use the regular check.")
-                elif not opened:
-                    raise HingeUnconfirmed(
-                        "Controller reports closed (00). Fully unfold both cups. If already open, run --diagnose.")
-            except HingeUnconfirmed as exc:
-                if self.closed_hinge or not check_only or final:
-                    raise
-                self.log(str(exc))
+            self.clock.sleep(delay)
+            # Every continue discards the round. Never reuse its hinge replies.
+            controller = self.controller_hinge(read_limit())
+            if self.closed_hinge:
+                if controller is None:
+                    self.log("Controller hinge timed out. Skipping this round.")
+                    continue
+                if controller != b"\x00":
+                    raise Stop("Controller reports open. Stop and use the regular check.")
+            elif controller != b"\x01":
+                reason = ("Controller hinge timed out after 1.85 s. Hinge state unknown. Run --diagnose."
+                          if controller is None else
+                          "Controller reports closed (00). Fully unfold both cups. If already open, run --diagnose.")
+                if not check_only or final:
+                    raise Stop(reason)
+                self.log(reason)
                 self.measure_audio(expires, full=False)
-                raise Stop("Hinge state was unconfirmed during the check. Repair remains blocked.") from None
+                raise Stop("Hinge state was unconfirmed during the check. Repair remains blocked.")
             self.clock.sleep(.38)
             start = self.now()
-            hinge, at = self.read("hinge")
-            if self.closed_hinge and hinge != b"\x00":
-                raise Stop("The closed hinge option requires a closed (00) reply from both chips on every check.")
+            hinge, at = self.read("hinge", timeout=read_limit())
             if hinge is None:
+                if self.closed_hinge:
+                    self.log("Audio hinge timed out. Skipping this round.")
                 fast = 0
                 continue
             zero = hinge == b"\x00"
+            if self.closed_hinge and not zero:
+                raise Stop("Audio chip reports open. The closed hinge readings no longer match.")
             fast = fast + 1 if not zero and at - start < .090 else 0
             if not zero and fast < 2:
                 continue
@@ -549,19 +561,25 @@ class Session:
                 return at
             self.wait_until(at + .050)
             if zero and matches == required:
-                data, status_at = self.read("status", cue=at, target=50)
-                if not data:
+                data, received_at = self.read("status", cue=at, target=50, timeout=read_limit())
+                if data is None:
+                    if self.closed_hinge:
+                        self.log("Update status timed out. Skipping this round.")
+                        continue
                     raise Stop("Update status is unavailable.")
                 if not self.report_status(data):
                     raise Stop("Update status differs. Leave the update state alone.")
                 self.log("Update status matches the original observation.")
                 if not final:
                     return True
+                status_at = received_at
                 expires = min(expires, status_at + 20)
                 continue
-            selection, _ = self.version(cue=at if zero else None)
+            selection, _ = self.version(cue=at if zero else None, timeout=read_limit())
             if selection is None:
                 if zero:
+                    if self.closed_hinge:
+                        self.log("Audio version timed out. Skipping this round.")
                     continue
                 raise Stop("No audio version reply.")
             current, pending = selection
@@ -576,6 +594,13 @@ class Session:
             if self.selection is None:
                 self.selection = selection
             matches += 1
+        else:
+            if self.closed_hinge:
+                raise Stop("Inconclusive after 26 rounds. Too few usable replies.")
+        if self.closed_hinge:
+            if status_at is not None:
+                raise Stop("No fresh hinge pair before the update status deadline.")
+            raise Stop("The 75-second sampling period ended. Too few usable replies.")
         raise Stop("Inconclusive. Too few usable startup replies.")
 
     def verify(self):
@@ -583,7 +608,10 @@ class Session:
         normal = True
         for index in range(4):
             self.clock.sleep(1.4)
-            if not self.controller_open():
+            controller = self.controller_hinge()
+            if controller is None:
+                raise Stop("Controller hinge timed out during verification.")
+            if controller != b"\x01":
                 if not self.closed_hinge:
                     raise Stop("Controller reports closed during verification.")
                 normal = False
@@ -621,6 +649,7 @@ class Session:
         self.retries = 2 if confirm is None and not closed_hinge else 0
         if closed_hinge:
             self.log("Experimental hinge check. Both chips must report closed (00) while physically unfolded.")
+            self.log("Incomplete rounds are skipped. Sampling for up to 75 seconds per check.")
         self.log("Checking for the startup fault. Keep both cups open.")
         self.clock.sleep(.38)
         if self.inspect(check_only=confirm is None) is None:

@@ -79,7 +79,7 @@ static bool controllerMatches(Session *s) {
            memcmp(r.data, controllerBuild, sizeof controllerBuild) == 0;
 }
 
-typedef enum { HINGE_OPEN, HINGE_CLOSED, HINGE_UNCONFIRMED, HINGE_ERROR } HingeState;
+typedef enum { HINGE_OPEN, HINGE_CLOSED, HINGE_NO_REPLY, HINGE_ERROR } HingeState;
 
 static HingeState controllerHinge(Session *s) {
     for (;;) {
@@ -94,10 +94,7 @@ static HingeState controllerHinge(Session *s) {
             say(s->link, "Controller hinge request failed. Check the USB connection.\n");
             return HINGE_ERROR;
         }
-        if (!s->retries) {
-            say(s->link, "Controller hinge timed out after 1.85 s. Hinge state unknown. Run --diagnose.\n");
-            return HINGE_UNCONFIRMED;
-        }
+        if (!s->retries) return HINGE_NO_REPLY;
         s->retries--;
         say(s->link, "Controller hinge timed out after 1.85 s. Retrying the read.\n");
         waitUntil(s, now(s) + .25);
@@ -309,10 +306,19 @@ Outcome runDiagnostics(Link *link) {
     return measureAudio(&s, now(&s) + 75, true);
 }
 
+// Bound each experimental read by the remaining sampling or status window.
+static bool timeForRead(Session *s, double end) {
+    if (!s->closedHinge) return true;
+    double left = end - now(s);
+    s->readLimit = left < normalLimit ? left : normalLimit;
+    return left > 0;
+}
+
 // Use fresh replies on every round. A timeout is never a closed reading.
 typedef enum { CHECK_ONLY, BEFORE_APPROVAL, AFTER_APPROVAL } Inspection;
 static Outcome inspect(Session *s, Inspection phase, double *cue) {
     Link *link = s->link;
+    s->readLimit = normalLimit;
     if (!controllerMatches(s)) {
         say(link, "Could not verify controller 1.9.12 on the same device.\n");
         return STOP;
@@ -323,18 +329,28 @@ static Outcome inspect(Session *s, Inspection phase, double *cue) {
     const unsigned required = finalCheck ? 1 : 2;
     double end = now(s) + 75.0, statusAt = 0;
     bool statusChecked = false;
-    for (unsigned i = 0; i < 26 && now(s) < end; i++) {
+    unsigned i;
+    for (i = 0; i < 26 && now(s) < end; i++) {
         if (statusChecked && now(s) - statusAt > 20.0) {
             say(link, "Update status expired before a fresh startup reply.\n");
             return STOP;
         }
         if (i && i % 5 == 0) say(link, "Still sampling the audio chip...\n");
-        waitUntil(s, now(s) + delays[i % 6]);
+        double next = now(s) + delays[i % 6];
+        if (s->closedHinge && next >= end) break;
+        waitUntil(s, next);
+        if (!timeForRead(s, end)) break;
         HingeState state = controllerHinge(s);
         if (s->closedHinge) {
+            if (state == HINGE_NO_REPLY) {
+                say(link, "Controller hinge timed out. Skipping this round.\n");
+                continue;
+            }
             if (state == HINGE_OPEN) say(link, "Controller reports open. Stop and use the regular check.\n");
             if (state != HINGE_CLOSED) return STOP;
         } else if (state != HINGE_OPEN) {
+            if (state == HINGE_NO_REPLY)
+                say(link, "Controller hinge timed out after 1.85 s. Hinge state unknown. Run --diagnose.\n");
             if (state == HINGE_CLOSED)
                 say(link, "Controller reports closed (00). Fully unfold both cups. "
                           "If already open, run --diagnose.\n");
@@ -345,16 +361,21 @@ static Outcome inspect(Session *s, Inspection phase, double *cue) {
             return STOP;
         }
         waitUntil(s, now(s) + .38);
+        if (!timeForRead(s, end)) break;
         Reply hinge;
         double start = now(s);
         Result result = query(s, AUDIO_HINGE, &hinge);
-        if (s->closedHinge && (result != OK || hinge.data[0] != 0)) {
-            say(link, "The closed hinge option requires a closed (00) reply from both chips on every check.\n");
-            return STOP;
+        if (result == TIMEOUT) {
+            if (s->closedHinge) say(link, "Audio hinge timed out. Skipping this round.\n");
+            stable = 0;
+            continue;
         }
-        if (result == TIMEOUT) { stable = 0; continue; }
         if (result != OK) return STOP;
         bool zero = hinge.data[0] == 0;
+        if (s->closedHinge && !zero) {
+            say(link, "Audio chip reports open. The closed hinge readings no longer match.\n");
+            return STOP;
+        }
         stable = !zero && hinge.at - start < .090 ? stable + 1 : 0;
         if (!zero && stable < 2) continue;
 
@@ -366,9 +387,15 @@ static Outcome inspect(Session *s, Inspection phase, double *cue) {
             return MATCH;
         }
         waitUntil(s, hinge.at + .050);
+        if (!timeForRead(s, end)) break;
         if (zero && matches == required) {
             Reply status;
-            if (timedQuery(s, TRANSFER_STATUS, hinge.at, 50, &status) != OK || !expectedTransferStatus(link, &status)) {
+            result = timedQuery(s, TRANSFER_STATUS, hinge.at, 50, &status);
+            if (result == TIMEOUT && s->closedHinge) {
+                say(link, "Update status timed out. Skipping this round.\n");
+                continue;
+            }
+            if (result != OK || !expectedTransferStatus(link, &status)) {
                 say(link, "Update status is missing or different. Leave the update state alone.\n");
                 return STOP;
             }
@@ -376,13 +403,17 @@ static Outcome inspect(Session *s, Inspection phase, double *cue) {
             if (!finalCheck) return MATCH;
             statusAt = status.at;
             statusChecked = true;
+            if (s->closedHinge && statusAt + 20.0 < end) end = statusAt + 20.0;
             continue; // Use a new zero for the one allowed change.
         }
 
         Reply version;
         result = zero ? timedQuery(s, AUDIO_VERSION, hinge.at, 50, &version)
                       : query(s, AUDIO_VERSION, &version);
-        if (result == TIMEOUT && zero) continue;
+        if (result == TIMEOUT && zero) {
+            if (s->closedHinge) say(link, "Audio version timed out. Skipping this round.\n");
+            continue;
+        }
         if (result != OK || !audioMatches(&version)) {
             say(link, "Could not verify audio build 4A394.\n");
             return STOP;
@@ -406,12 +437,20 @@ static Outcome inspect(Session *s, Inspection phase, double *cue) {
         if (!s->selection.pending) s->selection = value;
         matches++;
     }
-    say(link, "Could not capture enough startup replies. The diagnosis is inconclusive.\n");
+    if (!s->closedHinge)
+        say(link, "Could not capture enough startup replies. The diagnosis is inconclusive.\n");
+    else if (statusChecked)
+        say(link, "No fresh hinge pair before the update status deadline.\n");
+    else if (i == 26)
+        say(link, "Inconclusive after 26 rounds. Too few usable replies.\n");
+    else
+        say(link, "The 75-second sampling period ended. Too few usable replies.\n");
     return STOP;
 }
 
 static bool verify(Session *s) {
     Link *link = s->link;
+    s->readLimit = normalLimit;
     if (!controllerMatches(s)) return false;
     // In the opt-in case, still collect version readings on closed replies.
     // Full verification always requires normal open readings and timing.
@@ -419,6 +458,10 @@ static bool verify(Session *s) {
     for (unsigned i = 0; i < 4; i++) {
         waitUntil(s, now(s) + 1.4);
         HingeState state = controllerHinge(s);
+        if (state == HINGE_NO_REPLY) {
+            say(link, "Controller hinge timed out during verification.\n");
+            return false;
+        }
         if (state == HINGE_CLOSED) {
             if (!s->closedHinge) {
                 say(link, "Controller reports closed during verification.\n");
@@ -464,7 +507,8 @@ Outcome runSession(Link *link, bool repair, bool closedHinge) {
                  .closedHinge=closedHinge};
     double cue = 0;
     if (closedHinge)
-        say(link, "Experimental hinge check. Both chips must report closed (00) while physically unfolded.\n");
+        say(link, "Experimental hinge check. Both chips must report closed (00) while physically unfolded.\n"
+                  "Incomplete rounds are skipped. Sampling for up to 75 seconds per check.\n");
     say(link, "Checking for one specific Solo Pro startup fault. This can take 75 seconds.\n");
     Outcome result = inspect(&s, repair ? BEFORE_APPROVAL : CHECK_ONLY, &cue);
     if (result != MATCH) return result;

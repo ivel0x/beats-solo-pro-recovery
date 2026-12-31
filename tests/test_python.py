@@ -101,6 +101,7 @@ class SimulatedHeadset:
         elif command == 0x0432:
             self.opens += 1
             if (fault == "timeout" or (fault == "first missing" and self.opens == 1) or
+                    (fault == "intermittent" and self.opens in (8, 14)) or
                     (fault == "controller missing at cue" and self.statuses == 2)):
                 return 64
             if fault == "late hinge":
@@ -118,6 +119,7 @@ class SimulatedHeadset:
         elif command == 0x1432:
             self.audio_hinges += 1
             if (fault in ("silent", "folded silent", "no audio") or
+                    (fault == "intermittent" and self.opens in (4, 9, 13)) or
                     (fault == "audio missing at cue" and self.statuses == 2)):
                 return 64
             if (self.writes or fault in ("healthy", "responsive", "folded responsive") or
@@ -128,7 +130,7 @@ class SimulatedHeadset:
                 self.cue = self.time + delay
                 data = b"\x00"
         elif command == 0x1128:
-            if fault == "no audio":
+            if fault == "no audio" or (fault == "intermittent" and self.opens in (1, 3)):
                 return 64
             data = bytes.fromhex("28 00 c0 96 33 b3 95 37 04 00 b5 00") + bytes(12)
             if fault == "firmware" or (fault == "firmware changed" and self.confirmed):
@@ -159,6 +161,8 @@ class SimulatedHeadset:
                 else:
                     data += bytes((self.current, self.pending))
         elif command == 0x1122 and payload == b"\xde\x00":
+            if fault == "intermittent" and self.opens in (6, 11):
+                return 64
             self.statuses += 1
             data = bytearray(25)
             data[0], data[21] = 0xde, 0xff
@@ -551,7 +555,7 @@ class Diagnostics(unittest.TestCase):
                 self.assertNotIn("Matched the 01 AE", "\n".join(unit.events))
 
     def test_closed_hinge_requires_explicit_consistent_readings(self):
-        for fault in ("timeout", "late hinge", "first missing", "silent", "responsive", "early change",
+        for fault in ("timeout", "late hinge", "silent", "responsive", "early change",
                       "controller", "firmware", "early slot", "different status", "status timeout",
                       "firmware changed", "controller changed", "changed current", "late change", "swap",
                       "open after approval", "open at cue", "controller missing at cue", "audio open at cue",
@@ -571,6 +575,43 @@ class Diagnostics(unittest.TestCase):
             self.assertFalse(unit.writes)
         with self.assertRaises(ValueError):
             app.run(print, closed_hinge=True, diagnose=True)
+
+    def test_closed_hinge_skips_incomplete_rounds(self):
+        # First four rounds reproduce the Windows check. Later replies are simulated.
+        for repair in (False, True):
+            unit = SimulatedHeadset("intermittent", pending=0x0C, reports_closed=True)
+            report = unit.session.report = app.Report("repair" if repair else "check")
+            code = unit.session.run(unit.confirm if repair else None, closed_hinge=True)
+            self.assertEqual(code, 0 if repair else app.POSSIBLE)
+            self.assertEqual(unit.writes, [app.CLEAR_REPORT] if repair else [])
+            self.assertEqual(unit.versions, 3 if repair else 2)
+            self.assertEqual(unit.statuses, 2 if repair else 1)
+            self.assertEqual(unit.opens, 19 if repair else 7)
+            requests = [line.split()[2:4] for line in report.lines if line.startswith("+")]
+            self.assertEqual(requests[11:13], [["audio_hinge", "timeout"], ["controller_hinge", "ok"]])
+            for i, (name, outcome) in enumerate(requests):
+                if outcome == "timeout":
+                    self.assertEqual(requests[i+1][0], "controller_hinge")
+                if name in ("update_status", "cleanup"):
+                    self.assertEqual(requests[i-2:i], [["controller_hinge", "ok"], ["audio_hinge", "ok"]])
+            self.assertTrue(all(offset == 50 for offset in unit.offsets))
+
+    def test_closed_hinge_timeouts_are_bounded(self):
+        unit = SimulatedHeadset("first missing", pending=0x0C, reports_closed=True)
+        self.assertEqual(unit.session.run(closed_hinge=True), app.POSSIBLE)
+        self.assertEqual((unit.opens, unit.audio_hinges), (4, 3))
+        for fault in ("timeout", "silent", "no audio", "status timeout",
+                      "controller missing at cue", "audio missing at cue"):
+            with self.subTest(fault=fault):
+                unit = SimulatedHeadset(fault, pending=0x0C, reports_closed=True)
+                unit.session.report = app.Report("repair")
+                with self.assertRaises(app.Stop):
+                    unit.session.run(unit.confirm, closed_hinge=True)
+                self.assertFalse(unit.writes)
+                self.assertEqual(unit.confirmed, "cue" in fault)
+                self.assertGreater(sum(" timeout " in line for line in unit.session.report.lines), 1)
+                self.assertLessEqual(unit.opens, 26 + (3 if unit.confirmed else 0))
+                self.assertLess(unit.time, 80 if unit.confirmed else 76)
 
     def test_closed_hinge_confirmation_and_verification(self):
         for answer in ("CLEAR 0C", "CUPS OPEN CLEAR 00 0C", "CUPS OPEN CLEAR 01 AE", None):
@@ -738,7 +779,9 @@ class Window(unittest.TestCase):
         from tkinter import messagebox, simpledialog, ttk, filedialog
         root = self.root
         session_type = app.Session
-        units = iter([SimulatedHeadset("both stay closed", pending=0x0C) for _ in range(6)])
+        units = iter([SimulatedHeadset(fault, pending=0x0C, reports_closed=True) for fault in (
+            "both stay closed", "both stay closed", "intermittent", "intermittent",
+            "both stay closed", "both stay closed")])
         active = None
 
         def next_device():
@@ -767,6 +810,7 @@ class Window(unittest.TestCase):
             check.invoke()
             self.assertTrue(option.instate(["disabled"]))
             self.finish(check)
+            self.assertEqual(active.opens, 7)
             self.assertTrue(any(w.cget("text") == "Potential match · 01 0C"
                                 for w in root.winfo_children() if isinstance(w, tk.Label)))
             self.assertTrue(repair.instate(["!disabled"]))

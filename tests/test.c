@@ -104,7 +104,8 @@ typedef enum {
     SLOT_AFTER, SLOT_LAST, HINGE_TIMEOUT, MISS_ONCE, LATE_HINGE, PROBE_OFFSETS,
     CLOSED_ONCE, CLOSED_RESPONSIVE, CLOSED_SILENT, NO_AUDIO,
     CLOSED_APPROVED, CLOSED_AT_CUE, CLOSED_VERIFY,
-    OPEN_AT_START, OPEN_APPROVED, OPEN_AT_CUE, AUDIO_OPEN_AT_CUE, AUDIO_TIMEOUT_AT_CUE, CONTROLLER_TIMEOUT_AT_CUE
+    OPEN_AT_START, OPEN_APPROVED, OPEN_AT_CUE, AUDIO_OPEN_AT_CUE, AUDIO_TIMEOUT_AT_CUE,
+    CONTROLLER_TIMEOUT_AT_CUE, INTERMITTENT
 } Case;
 
 typedef struct {
@@ -143,7 +144,10 @@ static bool fakeConfirm(void *ctx, Selection selection, bool closedHinge) {
 static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, double timeout, Reply *out) {
     Fake *f = ctx;
     Case c = f->scenario;
-    assert(timeout == (f->diagnose ? 5.0 : req == CLEAR_PENDING ? 3.0 : 1.85));
+    if (f->closedHinge && !f->writes && req != CLEAR_PENDING)
+        assert(timeout > 0 && timeout <= 1.85);
+    else
+        assert(timeout == (f->diagnose ? 5.0 : req == CLEAR_PENDING ? 3.0 : 1.85));
     if (f->diagnose) assert(req != CLEAR_PENDING);
     uint8_t tx[64];
     assert(!f->gone && !f->sequences[seq]);
@@ -161,6 +165,7 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
     case CONTROLLER_HINGE:
         f->opens++;
         if (c == HINGE_TIMEOUT || (c == MISS_ONCE && f->opens == 1) ||
+            (c == INTERMITTENT && (f->opens == 8 || f->opens == 14)) ||
             (c == CONTROLLER_TIMEOUT_AT_CUE && f->transfers == 2)) {
             f->time += timeout;
             return TIMEOUT;
@@ -179,6 +184,7 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
     case AUDIO_HINGE:
         f->hingeReads++;
         if (c == SILENT || c == CLOSED_SILENT || c == NO_AUDIO ||
+            (c == INTERMITTENT && (f->opens == 4 || f->opens == 9 || f->opens == 13)) ||
             (c == AUDIO_TIMEOUT_AT_CUE && f->transfers == 2)) { f->time += timeout; return TIMEOUT; }
         if (f->writes || c == HEALTHY || c == FAST_OPEN || c == CLOSED_RESPONSIVE) {
             data[0] = c != CLOSED_AFTER && !(f->closedHinge && c == CLOSED);
@@ -210,8 +216,9 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
             data[25] = c == UNCHANGED || (c == BAD_LAST && f->verification == 3) ? f->pending : 0xff;
             if (c == SLOW_AFTER) delay = .19;
         } else {
-            if (c == DROP_FIRST_READ && f->hingeReads == 1) {
-                f->time += 1.85;
+            if ((c == DROP_FIRST_READ && f->hingeReads == 1) ||
+                (c == INTERMITTENT && (f->opens == 1 || f->opens == 3))) {
+                f->time += timeout;
                 return TIMEOUT;
             }
             f->versions++;
@@ -236,6 +243,10 @@ static Result fakeExchange(void *ctx, Request req, uint8_t seq, double cue, doub
             assert(!cue);
         else
             assert(f->time - f->zero > .049 && f->time - f->zero < .051);
+        if (c == INTERMITTENT && (f->opens == 6 || f->opens == 11)) {
+            f->time += timeout;
+            return TIMEOUT;
+        }
         f->transfers++;
         if (c == STATUS_TIMEOUT) { f->time += timeout; return TIMEOUT; }
         data[0]=0xde; data[21]=0xff;
@@ -369,6 +380,21 @@ static void closedCase(Case c, uint8_t current, uint8_t pending, bool repair, Ou
     assert(!strstr(text, "CUPS OPEN CLEAR"));
     if (!repair || pending < 2 || pending == 0xff || current > 1) assert(f.prompts == 0);
     if (result == POSSIBLE) assert(f.versions == 2 && f.transfers == 1);
+    if (c == INTERMITTENT) {
+        assert(f.opens == (repair ? 19 : 7));
+        assert(strstr(text, "Audio hinge timed out. Skipping this round."));
+        assert(strstr(text, "Update status timed out. Skipping this round."));
+        assert(strstr(text, "Audio version timed out. Skipping this round."));
+        if (repair) assert(strstr(text, "Controller hinge timed out. Skipping this round."));
+    }
+    if (c == AUDIO_TIMEOUT_AT_CUE || c == CONTROLLER_TIMEOUT_AT_CUE) {
+        assert(f.transfers == 2 && f.opens > 6 && f.time < 65);
+        assert(strstr(text, "update status deadline"));
+    }
+    if (c == HINGE_TIMEOUT || c == SILENT || c == STATUS_TIMEOUT) {
+        assert(f.opens > 4 && f.opens <= 26 && f.time <= 76 && !f.prompts);
+        assert(strstr(text, "75-second sampling period") || strstr(text, "26 rounds"));
+    }
     if (writes) assert(f.prompts == 1 && f.transfers == 2 && f.versions == 3);
     if (writes && result == SUCCESS) assert(f.verification == 3 && strstr(text, "USB verification passed"));
     if (result == UNCERTAIN) assert(strstr(text, "Do not repeat") && !strstr(text, "USB verification passed"));
@@ -382,6 +408,11 @@ static void closedCase(Case c, uint8_t current, uint8_t pending, bool repair, Ou
 }
 
 static void closedTests(void) {
+    // The Windows trace ended at round four. Simulate replies resuming,
+    // including missed reads after approval and after a valid status.
+    closedCase(INTERMITTENT, 1, 0x0c, false, POSSIBLE, 0);
+    closedCase(INTERMITTENT, 1, 0x0c, true, SUCCESS, 1);
+    closedCase(MISS_ONCE, 1, 0x0c, false, POSSIBLE, 0);
     // Same bytes as the Windows log. Only the read-only part was observed.
     closedCase(CLOSED, 1, 0x0c, false, POSSIBLE, 0);
     closedCase(CLOSED, 1, 0x0c, true, UNCERTAIN, 1);
